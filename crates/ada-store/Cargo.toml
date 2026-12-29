@@ -1,0 +1,36 @@
+[package]
+name = "ada-store"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "SQLite, example manifest and keyring ports for ADA."
+
+[dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+keyring = "=3.6.3"
+ada-domain = { path = "../ada-domain" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "=3.6.3", features = ["sync-secret-service"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "=3.6.3", features = ["apple-native"] }
+# Attribute-only presence probe (kSecReturnAttributes without kSecReturnData), already in the
+# keyring apple-native dependency chain.
+security-framework = "3"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "=3.6.3", features = ["windows-native"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
+keyring = "=3.6.3"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

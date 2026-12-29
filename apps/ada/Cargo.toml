@@ -1,0 +1,11 @@
+[package]
+name = "ada"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+ada-app = { path = "../../crates/ada-app" }
+
+[lints]
+workspace = true

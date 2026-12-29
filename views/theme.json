@@ -1,0 +1,62 @@
+{
+  "name": "ADA",
+  "cssVars": {
+    "theme": {
+      "radius": "0.75rem",
+      "font-sans": "\"SF Pro Text\", \"SF Pro Display\", \"Segoe UI Variable\", \"Segoe UI\", system-ui, sans-serif",
+      "font-mono": "\"MesloLGM Nerd Font Mono\", Menlo, Monaco, \"SF Mono\", monospace"
+    },
+    "light": {
+      "background": "#0b111b",
+      "foreground": "#e6edf7",
+      "card": "#151f30",
+      "card-foreground": "#e6edf7",
+      "popover": "#1a263b",
+      "popover-foreground": "#e6edf7",
+      "primary": "#6ea8ff",
+      "primary-foreground": "#0b111b",
+      "secondary": "#151f30",
+      "secondary-foreground": "#e6edf7",
+      "muted": "#182336",
+      "muted-foreground": "#8ea1bd",
+      "accent": "#1f2f47",
+      "accent-foreground": "#e6edf7",
+      "destructive": "#ff7b72",
+      "success": "#7ee787",
+      "warning": "#f2cc60",
+      "chart-1": "#6ea8ff",
+      "chart-2": "#7ee787",
+      "chart-3": "#c297ff",
+      "chart-4": "#f2cc60",
+      "border": "#26354d",
+      "input": "#0d1522",
+      "ring": "#6ea8ff"
+    },
+    "dark": {
+      "background": "#0b111b",
+      "foreground": "#e6edf7",
+      "card": "#151f30",
+      "card-foreground": "#e6edf7",
+      "popover": "#1a263b",
+      "popover-foreground": "#e6edf7",
+      "primary": "#6ea8ff",
+      "primary-foreground": "#0b111b",
+      "secondary": "#151f30",
+      "secondary-foreground": "#e6edf7",
+      "muted": "#182336",
+      "muted-foreground": "#8ea1bd",
+      "accent": "#1f2f47",
+      "accent-foreground": "#e6edf7",
+      "destructive": "#ff7b72",
+      "success": "#7ee787",
+      "warning": "#f2cc60",
+      "chart-1": "#6ea8ff",
+      "chart-2": "#7ee787",
+      "chart-3": "#c297ff",
+      "chart-4": "#f2cc60",
+      "border": "#26354d",
+      "input": "#0d1522",
+      "ring": "#6ea8ff"
+    }
+  }
+}

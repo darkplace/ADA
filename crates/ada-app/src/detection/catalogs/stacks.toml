@@ -1,0 +1,149 @@
+# Ported from storytold/craft-anything (crates/ai/src/rebuild/stacks.toml), MIT OR Apache-2.0.
+# Copyright Craft Anything contributors. Adapted for ADA as an embedded catalogue.
+#
+# The stacks Builder knows and the phrases that ask for one by name. Add a stack here; kinds name
+# their default stack by `name`.
+# `asked_by` phrases are matched on the request's lower-case words with punctuation turned into
+# spaces and padded with spaces ("Next.js," reads " next js "), first stack in this order wins.
+#
+# `uses` lists package.json dependencies that show a build was made with the stack, so a build
+# left to the builder ("Builder's choice") is recorded under the stack it really used. They, and
+# Cargo.toml dependencies, also show what a person's own project is built with; `needs` lists what
+# must be there too before it counts (Vite alone could be Vue or Svelte).
+#
+# `found_by` lists files, relative to a folder, that show a person's own project is built with
+# the stack (`*.uproject` matches by its ending). An engine's file says most, then `uses`, then
+# the others in this order, so "Builder's choice" takes any project whose dependencies name no
+# stack here: the builder keeps to what's there.
+#
+# `toolchains` names the toolchains.toml entries its build can be checked with, the first whose
+# files are there (Java's Maven, then Gradle), so a project moved to another language is checked
+# in the new one while the old manifest is still there.
+#
+# `site` marks a stack whose build is a website, so a project built with it and with nothing to
+# recreate is one, whatever its request says.
+#
+# A `[[library]]` is a component or styling library asked for on top of a stack ("shadcn",
+# "tailwind"), with the stacks it works with.
+#
+[[stack]]
+name = "Builder's choice"
+found_by = ["package.json", "Cargo.toml", "Gemfile", "composer.json", "CMakeLists.txt", "Makefile"]
+
+[[stack]]
+name = "Phaser"
+toolchains = ["Node.js"]
+asked_by = [" in phaser ", " with phaser ", " using phaser ", " use phaser "]
+uses = ["phaser"]
+
+[[stack]]
+name = "Bevy"
+toolchains = ["Rust"]
+program = "cargo"
+program_from = "Install Rust from https://rustup.rs"
+asked_by = [" in bevy ", " with bevy ", " using bevy ", " use bevy "]
+uses = ["bevy"]
+
+[[stack]]
+name = "Electron"
+toolchains = ["Node.js"]
+asked_by = [" electron "]
+uses = ["electron"]
+
+[[stack]]
+name = "Next.js + TypeScript"
+toolchains = ["Node.js"]
+site = true
+asked_by = [" nextjs ", " next js ", " use next ", " using next ", " in next "]
+uses = ["next"]
+
+[[stack]]
+name = "Python"
+toolchains = ["Python"]
+asked_by = [" in python", " with python"]
+found_by = ["pyproject.toml", "requirements.txt", "setup.py"]
+
+# " in go " alone would also match "sign in, go to…", and "python to go" "use Python to go
+# through…": a request for Go says "it", "rewrite" or "written" with it, or is a port ("from
+# Python to Go", "port this to Go").
+[[stack]]
+name = "Go"
+toolchains = ["Go"]
+found_by = ["go.mod"]
+asked_by = [" in golang ", " with golang ", " using golang ", " in go lang ", " it in go ", " this in go ", " rewrite in go ", " written in go ", " port it to go ", " port this to go ", " to golang ", " from rust to go ", " from python to go ", " from java to go ", " from javascript to go ", " from typescript to go ", " from node to go ", " from csharp to go ", " from dotnet to go "]
+
+# "C#" reads "csharp" and ".NET" "dotnet" (`words`), so neither is taken for C or for "net
+# revenue".
+[[stack]]
+name = "C# (.NET)"
+toolchains = [".NET"]
+found_by = ["*.sln", "*.csproj"]
+asked_by = [" csharp ", " c sharp ", " dotnet ", " net core "]
+
+# The trailing space keeps " in javascript" out.
+[[stack]]
+name = "Java"
+toolchains = ["Maven", "Gradle"]
+found_by = ["pom.xml", "build.gradle", "build.gradle.kts"]
+asked_by = [" in java ", " with java ", " using java ", " port it to java ", " port this to java ", " from rust to java ", " from python to java ", " from go to java ", " from golang to java ", " from javascript to java ", " from typescript to java ", " from node to java ", " from csharp to java ", " from dotnet to java "]
+
+[[stack]]
+name = "React + TypeScript (Vite)"
+toolchains = ["Node.js"]
+site = true
+asked_by = [" in typescript", " in react", " with react", " in javascript", " vite "]
+uses = ["vite"]
+needs = ["react"]
+
+[[stack]]
+name = "Plain HTML and CSS"
+site = true
+asked_by = [" html and css ", " plain html ", " no frameworks ", " no javascript ", " no build step ", " static html "]
+found_by = ["index.html"]
+
+[[stack]]
+name = "Rust (console)"
+toolchains = ["Rust"]
+program = "cargo"
+program_from = "Install Rust from https://rustup.rs"
+uses = []
+
+[[stack]]
+name = "Rust + macroquad"
+toolchains = ["Rust"]
+program = "cargo"
+program_from = "Install Rust from https://rustup.rs"
+engine = "rust"
+uses = ["macroquad"]
+
+[[stack]]
+name = "Rust + egui (eframe)"
+toolchains = ["Rust"]
+program = "cargo"
+program_from = "Install Rust from https://rustup.rs"
+uses = ["eframe", "egui"]
+
+[[stack]]
+name = "Unity"
+engine = "unity"
+found_by = ["ProjectSettings/ProjectVersion.txt"]
+
+[[stack]]
+name = "Unreal Engine"
+engine = "unreal"
+found_by = ["*.uproject"]
+
+[[stack]]
+name = "Godot"
+engine = "godot"
+found_by = ["project.godot"]
+
+[[library]]
+name = "shadcn/ui"
+asked_by = [" shadcn ", " shadcnui "]
+stacks = ["Next.js + TypeScript", "React + TypeScript (Vite)", "Electron", "Builder's choice"]
+
+[[library]]
+name = "Tailwind CSS"
+asked_by = [" tailwind ", " tailwindcss "]
+stacks = ["Next.js + TypeScript", "React + TypeScript (Vite)", "Electron", "Builder's choice"]

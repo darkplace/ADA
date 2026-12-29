@@ -1,0 +1,67 @@
+{
+  "name": "ADA",
+  "id": "dev.ada.views",
+  "version": "0.1.1",
+  "build": 2,
+  "theme": "theme.json",
+  "appearance": "dark",
+  "updater": {
+    "github": "darkplace/ADA"
+  },
+  "singleInstance": true,
+  "capabilities": {
+    "application": true,
+    "notifications": true,
+    "audio": true,
+    "host": [
+      "ada.*",
+      "generate.*",
+      "render.*",
+      "game.*",
+      "sculta.*",
+      "pipeline.start",
+      "pipeline.advance",
+      "assets.library",
+      "assets.recipe",
+      "assets.slice.set",
+      "assets.gpu.status",
+      "assets.gpu.release",
+      "assets.engine.test",
+      "builder.*",
+      "quality.metrics",
+      "integrations.*",
+      "integrations.jev.test",
+      "plugin.panel.*",
+      "plugins.*",
+      "media.url",
+      "media.bytes",
+      "media.upload",
+      "media.remove",
+      "media.style.get",
+      "media.style.save",
+      "media.style",
+      "media.frame",
+      "media.providers",
+      "media.speech",
+      "media.sfx",
+      "media.higgsfield"
+    ],
+    "clipboard": true,
+    "network": {
+      "http": [
+        {
+          "host": "127.0.0.1",
+          "methods": ["GET", "HEAD"],
+          "schemes": ["http"],
+          "pathPrefix": "/m/"
+        }
+      ]
+    },
+    "openUrl": { "schemes": ["https"] },
+    "webview": {
+      "hosts": [
+        "*"
+      ]
+    }
+  }
+}

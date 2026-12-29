@@ -1,0 +1,8 @@
+MesloLGS NF is Meslo LG (Apache License 2.0, © André Berg; derived from Bitstream Vera
+and Apple Menlo) patched with Nerd Fonts (MIT, © Ryan L McIntyre).
+
+Upstream:
+- https://github.com/andreberg/Meslo-Font
+- https://github.com/ryanoasis/nerd-fonts
+
+The Apache License 2.0 text is in licenses/Apache-2.0.txt.

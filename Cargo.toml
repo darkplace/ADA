@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ada-domain",
+    "crates/ada-store",
+    "crates/ada-llm",
+    "crates/ada-agent",
+    "crates/ada-app",
+    "crates/ada-render",
+    "crates/ada-game",
+    "apps/ada",
+]
+
+[workspace.package]
+version = "0.1.1"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+expect_used = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+
+# Debug info and incremental artifacts are off for dev/test so builds do not bloat
+# the target directory.
+[profile.dev]
+debug = 0
+incremental = false
+split-debuginfo = "off"
+
+[profile.test]
+debug = 0
+incremental = false
+split-debuginfo = "off"

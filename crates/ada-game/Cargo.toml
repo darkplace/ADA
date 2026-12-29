@@ -1,0 +1,28 @@
+[package]
+name = "ada-game"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy = { version = "0.19", default-features = false, features = [
+    "std",
+    "async_executor",
+    "multi_threaded",
+    "bevy_log",
+    "bevy_sprite_render",
+    "bevy_text",
+    "bevy_winit",
+    "default_font",
+    "keyboard",
+] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Wayland/X11 are Linux window backends; macOS/Windows use winit's native backend.
+bevy = { version = "0.19", default-features = false, features = ["wayland", "x11"] }
+
+[lints]
+workspace = true

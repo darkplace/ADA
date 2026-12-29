@@ -1,0 +1,93 @@
+[package]
+name = "ada-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+vte = "0.15"
+unicode-width = "0.2"
+url = "2"
+# Already locked by the HTTP stack; GLB transport uses standard padded base64.
+base64 = "=0.22.1"
+ada-llm = { path = "../ada-llm" }
+ada-domain = { path = "../ada-domain" }
+ada-store = { path = "../ada-store" }
+nsh-base = { version = "=0.9.0", default-features = false, features = ["editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
+nsh-engine = { version = "=0.9.0", features = ["updater"] }
+serde.workspace = true
+serde_json.workspace = true
+# Embedded detection catalogues ported from Craft Anything (MIT OR Apache-2.0). Already in the
+# workspace lock file (toml 0.8.23) and the offline registry cache.
+toml = "=0.8.23"
+futures-channel = "0.3"
+futures-executor = "0.3"
+futures-util = { version = "0.3", default-features = false }
+log = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+thiserror.workspace = true
+uuid = { version = "1", features = ["v4"] }
+# Already locked and compiled by ada-llm; blocking HTTP with rustls for the ComfyUI client.
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+# Already in the lock file (transitive): stable media ids are SHA-256 over the relative path.
+sha2 = "0.10.9"
+# The signed plugin registry (phase P2): Ed25519 over `<id>@<version>:<sha256>` and the tar.gz the
+# artifact is unpacked from. `tar` without its `xattr` feature: every entry is validated before
+# anything is written and the `xattr` crate is not in the offline cache.
+ed25519-dalek = "2.2"
+flate2 = "1"
+tar = { version = "0.4.46", default-features = false }
+# Decodes the embedded legacy `tray.png` into the ARGB32 pixmaps the item carries.
+png = "0.17"
+# Decodes the embedded legacy app icon into the window's `_NET_WM_ICON`; only the PNG codec, and
+# the same 0.25 the GPUI platform already compiles (`WindowOptions::icon` is its `RgbaImage`).
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# The VNC bridge of a plugin panel (phase P7c): the loopback WebSocket the panel dials. Blocking
+# API, already locked and in the offline cache through `tokio-tungstenite`.
+tungstenite = "0.28"
+tempfile.workspace = true
+# Already locked and compiled by ada-store (bundled SQLite). The quota probe reads the credentials
+# OpenCode's own CLI keeps in its database, as the legacy does.
+rusqlite.workspace = true
+# Already locked. Output globs walk the project's files without following directory symlinks.
+walkdir = "2.5"
+# Already locked and in the offline cache through usvg. Enumerates the fonts installed in the OS
+# for the Appearance font selectors (sans and monospaced faces).
+fontdb = "=0.24.0"
+# Already locked (transitive via bevy_winit) and in the offline cache. Resolves the OS locale when
+# the saved language is `system` and `ADA_LOCALE` is not set.
+sys-locale = "0.3.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "sound", "webp", "webview", "updater"] }
+# The XDG FileChooser portal for the file dialogs, driven by `futures_executor::block_on` on a
+# worker thread.
+ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "file_chooser"] }
+# Desktop notifications (legacy `core.ts` `push` funnel): the same `org.freedesktop.Notifications`
+# call Electron's `Notification` made; the blocking call runs on its own thread.
+notify-rust = "=4.19.0"
+# The system tray (legacy `ensureTray`): a `org.kde.StatusNotifierItem` with its
+# `com.canonical.dbusmenu` menu on the session bus. The blocking API runs the item on its own
+# thread with its own executor, so the UI loop is never blocked.
+zbus = "=5.19.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 0.9.0 declares no webview/sound/webp/net features: WKWebView, AVFoundation audio and WebP
+# ImageIO decoding are built into the backend, so there is no feature to request here.
+nsh-platform-macos = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "zlib", "updater"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# 0.9.0 has no sound feature: audio/video is the `media` feature (already enabled here) and
+# webview/webp are declared by the Windows crate. `net` is
+# omitted because it enables nsh-core/loader (ureq ~3.5.2), which conflicts with ada-app's pinned
+# ureq 3.5.1; Linux does not enable it either.
+nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "webp", "webview", "media", "updater"] }
+
+[dev-dependencies]
+nsh-core = { version = "=0.9.0", default-features = false, features = ["updater"] }
+
+[lints]
+workspace = true

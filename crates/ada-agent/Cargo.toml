@@ -1,0 +1,12 @@
+[package]
+name = "ada-agent"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Synchronous command bus for the ADA S0 core."
+
+[dependencies]
+ada-domain = { path = "../ada-domain" }
+
+[lints]
+workspace = true

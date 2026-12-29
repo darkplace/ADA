@@ -1,0 +1,21 @@
+[package]
+name = "ada-llm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Static provider catalog for ADA."
+
+[dependencies]
+ada-domain = { path = "../ada-domain" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# Already locked by the desktop stack; blocking HTTP with rustls, no async runtime.
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+url = "2"
+# ureq-proto traces raw HTTP bytes, including Authorization. Compile those traces out even
+# when a caller enables trace logging; debug/info/warn/error remain available workspace-wide.
+log = { version = "0.4", features = ["max_level_debug"] }
+
+[lints]
+workspace = true

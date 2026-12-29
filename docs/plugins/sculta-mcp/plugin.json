@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "sculta-mcp",
+  "name": "Sculta MCP",
+  "version": "0.4.7",
+  "apiVersion": "1",
+  "kind": "mcp",
+  "description": "External MCP plugin manifest for Sculta. Sculta is an optional GPL-3.0-or-later dependency installed separately by the user and not included or downloaded by ADA.",
+  "transport": {
+    "type": "stdio",
+    "command": "sculta-mcp",
+    "args": ["--root", "data", "--log", "data/sculta-mcp.jsonl"]
+  },
+  "surfaces": ["orchestrator"],
+  "capabilities": {},
+  "defaultEnabled": true,
+  "tools": [
+    {
+      "name": "eval",
+      "description": "Evaluate a Sculta document and optionally write a PNG or GLB preview."
+    },
+    {
+      "name": "inspect",
+      "description": "Inspect entities, hierarchy and metrics of a Sculta document."
+    },
+    {
+      "name": "tx",
+      "description": "Apply a transactional batch of edits to a Sculta document."
+    },
+    {
+      "name": "export",
+      "description": "Export a Sculta document to a supported file format."
+    }
+  ]
+}

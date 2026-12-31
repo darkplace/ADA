@@ -101,6 +101,7 @@ const rows: [string, string, string, string][] = [
   ["setup.reviewSummaryInfo", "Review the required and optional steps before finishing.", "Revisa los pasos obligatorios y los opcionales antes de terminar.", "راجع الخطوات المطلوبة والاختيارية قبل الإنهاء."],
   ["setup.reviewAndFinish", "Review and finish", "Revisar y terminar", "راجع وأنهِ"],
   ["setup.finishOpenProject", "Finish and open project", "Terminar y abrir proyecto", "أنهِ وافتح المشروع"],
+  ["setup.skip", "Skip", "Saltar", "تخطي"],
 ];
 
 export const SETUP_STRINGS: Partial<Record<Lang, Record<string, string>>> & Record<"en" | "es" | "ar", Record<string, string>> = { en: {}, es: {}, ar: {} };

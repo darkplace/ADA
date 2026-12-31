@@ -189,6 +189,22 @@ export function finishSetup(): void {
   postComplete();
 }
 
+/**
+ * Skip. First run marks setup completed through the settings save with the values already there
+ * (no provider/model writes); again mode returns to Settings without writing anything.
+ */
+export function skipSetup(): void {
+  setupError.set(null);
+  if (setupAgain()) {
+    closeSetup();
+    return;
+  }
+  setupStep.set(0);
+  setupReview.set(false);
+  saveSettings({ setupCompleted: true });
+  go("projects");
+}
+
 /** Takes the shell's answer to Finish: the fresh snapshot already arrived, so `setupCompleted` is true by now. */
 export function connectSetup(): void {
   addMutationHandler((result) => {

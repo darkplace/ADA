@@ -794,7 +794,7 @@ function ExpandedSidebar() {
           </View>
         </View>
       </View>
-      <View class="min-h-0 flex-1 px-2 pb-2" accessibilityLabel="sidebar-projects">
+      <View class="min-h-0 flex-1 px-2 pt-1.5 pb-3.5" accessibilityLabel="sidebar-projects">
         {projects().length === 0 ? (
           query() !== "" ? (
             <Text class="px-2 py-1 text-xs text-muted-foreground">{t("nav.noResults")}</Text>

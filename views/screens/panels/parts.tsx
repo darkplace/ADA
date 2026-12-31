@@ -14,7 +14,7 @@ export { Ring, type RingTone } from "../../ui/data";
 export const PANEL_SCROLLBAR = {
   mode: "always",
   vertical: {
-    class: "absolute inset-y-0 end-0 w-2.5 p-0.5",
+    class: "absolute inset-y-1.5 end-0 w-2.5 p-0.5",
     thumbClass: "w-full rounded-full bg-foreground/30 hover:bg-foreground/50",
   },
 } as const;

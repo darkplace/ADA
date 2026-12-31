@@ -22,6 +22,7 @@ import {
   setupReview,
   setupStep,
   skipOrchestrator,
+  skipSetup,
   stepReady,
   stepState,
   type StepId,
@@ -1089,6 +1090,9 @@ function Footer() {
         )}
       </View>
       <View class="flex-row items-center gap-2">
+        <Button accessibilityLabel={t("setup.skip")} onPress={skipSetup} disabled={setupBusy()} class={outline}>
+          <Text class="text-sm text-foreground">{t("setup.skip")}</Text>
+        </Button>
         {setupReview() || setupStep() > 0 ? (
           <Button
             accessibilityLabel={t("setup.back")}

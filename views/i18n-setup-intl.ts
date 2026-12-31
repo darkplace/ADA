@@ -42,6 +42,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Revisa els passos obligatoris i els opcionals abans d'acabar.",
     "setup.reviewAndFinish": "Revisa i acaba",
     "setup.finishOpenProject": "Acaba i obre el projecte",
+    "setup.skip": "Omet",
   },
   fr: {
     "setup.orchestratorNoProviders": "Aucun fournisseur n’est encore disponible. Configurez-en un dans Paramètres → Modèles/Fournisseurs ou ignorez cette étape pour l’instant.",
@@ -82,6 +83,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Vérifiez les étapes obligatoires et facultatives avant de terminer.",
     "setup.reviewAndFinish": "Vérifier et terminer",
     "setup.finishOpenProject": "Terminer et ouvrir le projet",
+    "setup.skip": "Passer",
   },
   pt: {
     "setup.orchestratorNoProviders": "Ainda não há fornecedores disponíveis. Configure um em Configurações → Modelos/Fornecedores ou ignore esta etapa por agora.",
@@ -122,6 +124,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Revise os passos obrigatórios e opcionais antes de terminar.",
     "setup.reviewAndFinish": "Revisar e terminar",
     "setup.finishOpenProject": "Terminar e abrir projeto",
+    "setup.skip": "Ignorar",
   },
   de: {
     "setup.orchestratorNoProviders": "Noch keine Anbieter verfügbar. Konfigurieren Sie einen unter Einstellungen → Modelle/Anbieter oder überspringen Sie diesen Schritt vorerst.",
@@ -162,6 +165,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Prüfen Sie die Pflicht- und optionalen Schritte vor dem Abschluss.",
     "setup.reviewAndFinish": "Prüfen und abschließen",
     "setup.finishOpenProject": "Abschließen und Projekt öffnen",
+    "setup.skip": "Überspringen",
   },
   it: {
     "setup.orchestratorNoProviders": "Nessun fornitore ancora disponibile. Configurane uno in Impostazioni → Modelli/Fornitori o salta questo passaggio per ora.",
@@ -202,6 +206,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Controlla i passaggi obbligatori e facoltativi prima di terminare.",
     "setup.reviewAndFinish": "Rivedi e termina",
     "setup.finishOpenProject": "Termina e apri progetto",
+    "setup.skip": "Salta",
   },
   zh: {
     "setup.orchestratorNoProviders": "尚无可用提供商。请在设置 → 模型/提供商中配置一个，或暂时跳过此步骤。",
@@ -242,6 +247,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "完成前请检查必需步骤和可选步骤。",
     "setup.reviewAndFinish": "检查并完成",
     "setup.finishOpenProject": "完成并打开项目",
+    "setup.skip": "跳过",
   },
   ja: {
     "setup.orchestratorNoProviders": "利用可能なプロバイダーはまだありません。設定 → モデル/プロバイダーで設定するか、今はこのステップをスキップしてください。",
@@ -282,6 +288,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "完了する前に必須ステップと任意ステップを確認してください。",
     "setup.reviewAndFinish": "確認して完了",
     "setup.finishOpenProject": "完了してプロジェクトを開く",
+    "setup.skip": "スキップ",
   },
   ko: {
     "setup.orchestratorNoProviders": "아직 사용 가능한 제공업체가 없습니다. 설정 → 모델/제공업체에서 구성하거나 지금은 이 단계를 건너뛰세요.",
@@ -322,6 +329,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "완료하기 전에 필수 단계와 선택 단계를 확인하세요.",
     "setup.reviewAndFinish": "검토 후 완료",
     "setup.finishOpenProject": "완료하고 프로젝트 열기",
+    "setup.skip": "건너뛰기",
   },
   uk: {
     "setup.orchestratorNoProviders": "Ще немає доступних постачальників. Налаштуйте одного в Налаштування → Моделі/Постачальники або пропустіть цей крок наразі.",
@@ -362,6 +370,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Перевірте обов’язкові й необов’язкові кроки перед завершенням.",
     "setup.reviewAndFinish": "Перевірити й завершити",
     "setup.finishOpenProject": "Завершити й відкрити проєкт",
+    "setup.skip": "Пропустити",
   },
   ru: {
     "setup.orchestratorNoProviders": "Пока нет доступных провайдеров. Настройте одного в Настройки → Модели/Провайдеры или пропустите этот шаг сейчас.",
@@ -402,6 +411,7 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "Проверьте обязательные и необязательные шаги перед завершением.",
     "setup.reviewAndFinish": "Проверить и завершить",
     "setup.finishOpenProject": "Завершить и открыть проект",
+    "setup.skip": "Пропустить",
   },
   hi: {
     "setup.orchestratorNoProviders": "अभी कोई प्रदाता उपलब्ध नहीं है। सेटिंग्स → मॉडल/प्रदाता में एक कॉन्फ़िगर करें, या अभी यह चरण छोड़ दें।",
@@ -442,5 +452,6 @@ export const SETUP_INTL_STRINGS: Record<Exclude<Lang, "en" | "es" | "ar">, Recor
     "setup.reviewSummaryInfo": "खत्म करने से पहले ज़रूरी और वैकल्पिक चरण देख लें।",
     "setup.reviewAndFinish": "समीक्षा करें और खत्म करें",
     "setup.finishOpenProject": "खत्म करें और प्रोजेक्ट खोलें",
+    "setup.skip": "छोड़ें",
   },
 };

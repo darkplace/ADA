@@ -28,7 +28,8 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 thiserror.workspace = true
 uuid = { version = "1", features = ["v4"] }
 # Already locked and compiled by ada-llm; blocking HTTP with rustls for the ComfyUI client.
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+# 3.5.2 matches the `~3.5.2` requirement of nsh-core/nsh-engine with the shared `net` feature.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 # Already in the lock file (transitive): stable media ids are SHA-256 over the relative path.
 sha2 = "0.10.9"
 # The signed plugin registry (phase P2): Ed25519 over `<id>@<version>:<sha256>` and the tar.gz the
@@ -62,7 +63,7 @@ sys-locale = "0.3.2"
 rustix = { version = "1.1.6", features = ["fs", "process", "pty", "termios"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "sound", "webp", "webview", "updater"] }
+nsh-platform-linux = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "sound", "webp", "webview", "updater", "net"] }
 # The XDG FileChooser portal for the file dialogs, driven by `futures_executor::block_on` on a
 # worker thread.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "file_chooser"] }
@@ -81,10 +82,8 @@ nsh-platform-macos = { version = "=0.9.0", default-features = false, features = 
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # 0.9.0 has no sound feature: audio/video is the `media` feature (already enabled here) and
-# webview/webp are declared by the Windows crate. `net` is
-# omitted because it enables nsh-core/loader (ureq ~3.5.2), which conflicts with ada-app's pinned
-# ureq 3.5.1; Linux does not enable it either.
-nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "webp", "webview", "media", "updater"] }
+# webview/webp are declared by the Windows crate.
+nsh-platform-windows = { version = "=0.9.0", default-features = false, features = ["js", "shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "svg", "webp", "webview", "media", "updater", "net"] }
 
 [dev-dependencies]
 nsh-core = { version = "=0.9.0", default-features = false, features = ["updater"] }

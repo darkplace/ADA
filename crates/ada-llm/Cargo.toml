@@ -11,7 +11,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 # Already locked by the desktop stack; blocking HTTP with rustls, no async runtime.
-ureq = { version = "=3.5.1", default-features = false, features = ["rustls"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 url = "2"
 # ureq-proto traces raw HTTP bytes, including Authorization. Compile those traces out even
 # when a caller enables trace logging; debug/info/warn/error remain available workspace-wide.

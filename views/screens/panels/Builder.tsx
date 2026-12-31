@@ -18,6 +18,7 @@ import type { IconName } from "../../icons";
 import { library, openViewerAsset, refreshLibrary, removeMedia, type LibraryAsset } from "../../library";
 import { centerWidth, openPanel } from "../../panels";
 import { playProject, playResultFor, playing } from "../../play";
+import { gameAssetsLocalReady } from "../../projectview";
 import { clearBuilderRejection, go, openProjectCreate, selectedProjectId, selectedTask, settings, snapshot, t } from "../../store";
 import type { AcceptanceUnknown, BuilderRound, BuilderRoundCheck, BuilderRun, Claim } from "../../types";
 import { SliderField, SelectTrigger, selectItem, selectPopup } from "../../ui/inputs";
@@ -38,6 +39,8 @@ const failure = signal<string | null>(null);
 
 const TABS: BuilderTabId[] = ["build", "media"];
 const IDEAS = ["idea.create.0", "idea.create.1", "idea.create.2", "idea.create.3", "idea.create.4", "idea.create.5", "idea.create.6", "idea.create.7"] as const;
+const GAME_ASSET_IDEA = "idea.create.8";
+const ideaKeys = (): readonly string[] => (gameAssetsLocalReady() ? [...IDEAS, GAME_ASSET_IDEA] : IDEAS);
 
 const STATUS_KEYS: Record<string, string> = {
   new: "builder.status.new", inspecting: "builder.status.inspecting", building: "builder.status.building",
@@ -513,7 +516,7 @@ export function BuilderView(props: { wide?: boolean }) {
       ) : detectedStacks().length === 0 ? <Text class="text-xs text-muted-foreground">{t("builder.unknownStack")}</Text> : null}
       <SliderField label={t("builder.rounds")} hint={t("builder.roundsHint")} accessibilityLabel="builder-rounds" min={0} max={6} step={1} widthClass="w-full" value={currentRounds()} formatValue={(n) => (n === 0 ? t("builder.settings.noRounds") : String(n))} onChange={(n) => { rounds.set({ ...rounds(), [projectId]: n }); roundsTouched.set({ ...roundsTouched(), [projectId]: true }); }} />
       <Input accessibilityLabel="builder-request" multiline value={request()} onChange={(e) => drafts.set({ ...drafts(), [projectId]: e.value })} placeholder={hasBuild() ? t("builder.followUpPlaceholder") : t("builder.requestPlaceholder")} class={`min-h-24 w-full min-w-0 border border-border/80 bg-input px-2.5 py-2 text-xs text-foreground hover:border-ring/70 ${FOCUS} ${round("control")}`} />
-      <Select accessibilityLabel="builder-ideas" searchable searchPlaceholder={t("common.search")} value={null} placeholder={t("builder.ideasPlaceholder")} items={IDEAS.map((key) => ({ value: key, title: t(key) }))} onChange={(e) => { if (e.value) drafts.set({ ...drafts(), [projectId]: t(e.value) }); }} popupClass={POPUP_CLASS()} itemClass={POPUP_ITEM()} searchClass={`mb-1 h-7 w-full border border-border/80 bg-input px-2 text-xs text-foreground ${round("control")} ${FOCUS}`} renderItem={(entry: SelectEntry) => <View accessibilityLabel={`builder-ideas ${entry.value || entry.title}`} class="min-w-0 flex-1 py-0.5"><Text class="text-xs text-popover-foreground">{entry.title}</Text></View>} trigger={<SelectTrigger compact value="" placeholder={t("builder.ideasPlaceholder")} />} />
+      <Select accessibilityLabel="builder-ideas" searchable searchPlaceholder={t("common.search")} value={null} placeholder={t("builder.ideasPlaceholder")} items={ideaKeys().map((key) => ({ value: key, title: t(key) }))} onChange={(e) => { if (e.value) drafts.set({ ...drafts(), [projectId]: t(e.value) }); }} popupClass={POPUP_CLASS()} itemClass={POPUP_ITEM()} searchClass={`mb-1 h-7 w-full border border-border/80 bg-input px-2 text-xs text-foreground ${round("control")} ${FOCUS}`} renderItem={(entry: SelectEntry) => <View accessibilityLabel={`builder-ideas ${entry.value || entry.title}`} class="min-w-0 flex-1 py-0.5"><Text class="text-xs text-popover-foreground">{entry.title}</Text></View>} trigger={<SelectTrigger compact value="" placeholder={t("builder.ideasPlaceholder")} />} />
       <ActionToolbar accessibilityLabel={hasBuild() ? "builder-run-actions" : "builder-new-actions"} class="flex-row flex-wrap items-center gap-2">
         <ActionToolbarGroup class="flex-row flex-wrap items-center gap-2">
           {hasBuild() ? <ActionButton small icon="Play" label={t("builder.play")} accessibilityLabel="builder-play" disabled={running() || playing() === projectId} onPress={() => playProject(projectId)} /> : null}

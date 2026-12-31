@@ -2,9 +2,9 @@
 // independent of the provider catalog and driven only by the snapshot (models, contexts, efforts).
 import { computed, effect, signal, Text, untracked, View, type JSX } from "nsh";
 import { Select } from "nsh/base";
-import { modelEffortsFor, modelOffered, saveSettings, settingStr, snapshot, t } from "../../store";
+import { modelEffortsFor, modelOffered, pairForDisplay, pairModelValid, saveSettings, settingStr, snapshot, t } from "../../store";
 import type { Provider } from "../../types";
-import { chain, changeTarget, runtimeDefault, runtimeModels, saveChain } from "../../workspace";
+import { chain, changeTarget, runtimeModels, saveChain } from "../../workspace";
 import { SearchableSelect, SelectTrigger, isSelectOpen, modelOptions } from "../../ui/inputs";
 import { EffortSelect, stableEffortLevels } from "../../ui/effort";
 import { IconButton } from "../../ui/kit";
@@ -49,7 +49,7 @@ export function ModelSearchSelect(props: {
 /** Orchestrator model: provider, model and the selected model's real reasoning levels. */
 export function OrchestratorModelFields() {
   const savedProvider = (): string => settingStr("provider") || snapshot().selectedProvider;
-  const savedModel = (): string => settingStr("model") || snapshot().selectedModel;
+  const savedModel = (): string => pairForDisplay(savedProvider(), settingStr("model") || snapshot().selectedModel).model;
   const chosenProvider = signal(savedProvider());
   const chosenModel = signal(savedModel());
   let lastSavedProvider = savedProvider();
@@ -73,8 +73,13 @@ export function OrchestratorModelFields() {
   );
   const providerEntry = () => snapshot().providers.find((p) => p.id === chosenProvider()) ?? null;
   const providerCatalog = (): string[] => offeredModels(providerEntry(), providerEntry()?.models);
+  const currentModel = (): string => pairForDisplay(chosenProvider(), chosenModel()).model;
   const modelChoices = computed(
-    () => modelOptions([providerCatalog(), offeredModels(providerEntry(), providerModelsMap()[chosenProvider()])], chosenModel()),
+    () =>
+      modelOptions(
+        [providerCatalog(), offeredModels(providerEntry(), providerModelsMap()[chosenProvider()])],
+        currentModel() !== "" ? currentModel() : undefined,
+      ),
     { equals: equalOptions },
   );
   const modelsBusy = (): boolean => providerModelsBusy()[chosenProvider()] === true;
@@ -84,7 +89,13 @@ export function OrchestratorModelFields() {
     fetchProviderModels(provider);
   };
   const detectModels = (): void => refreshProvider(chosenProvider());
-  const levels = stableEffortLevels("orchestrator-effort", () => modelEffortsFor(chosenProvider(), chosenModel()), true);
+  const levels = stableEffortLevels(
+    "orchestrator-effort",
+    () => chosenProvider(),
+    currentModel,
+    () => modelEffortsFor(chosenProvider(), currentModel()),
+    true,
+  );
 
   const saveOrchestrator = (providerId: string, modelId: string, effort?: string): void => {
     const provider = providerId.trim();
@@ -103,18 +114,14 @@ export function OrchestratorModelFields() {
   };
 
   const pickProvider = (id: string): void => {
-    const entry = snapshot().providers.find((p) => p.id === id) ?? null;
-    const offered = offeredModels(entry, entry?.models);
-    const nextModel = entry !== null && entry.defaultModel !== "" && modelOffered(entry, entry.defaultModel)
-      ? entry.defaultModel
-      : offered[0] ?? "";
+    // Changing provider clears the model draft: no defaultModel or first catalog entry is guessed.
     chosenProvider.set(id);
-    chosenModel.set(nextModel);
-    if (nextModel !== "") saveOrchestrator(id, nextModel);
+    chosenModel.set("");
     refreshProvider(id);
   };
 
   const pickModel = (model: string): void => {
+    if (model !== "" && !pairModelValid(chosenProvider(), model)) return;
     chosenModel.set(model);
     saveOrchestrator(chosenProvider(), model);
     detectModels();
@@ -144,7 +151,7 @@ export function OrchestratorModelFields() {
                 compact
                 openKey="orchestrator-model"
                 label="orchestrator-model"
-                value={chosenModel()}
+                value={currentModel()}
                 options={modelChoices()}
                 placeholder={t("integrations.local.modelPlaceholder")}
                 onOpen={detectModels}
@@ -177,7 +184,7 @@ export function OrchestratorModelFields() {
               levels={levels()}
               includeDefault
               choiceLabel={(value) => `orchestrator-effort ${value}`}
-              onChange={(effort) => saveOrchestrator(chosenProvider(), chosenModel(), effort)}
+              onChange={(effort) => saveOrchestrator(chosenProvider(), currentModel(), effort)}
               triggerClass="w-full"
             />
           </View>
@@ -250,8 +257,17 @@ export function SpecialistModelFields(props: {
       ...offeredModels(row, providerModelsMap()[provider]),
     ];
   };
-  const currentModel = (): string => (destination() === "default" ? "" : (primary()?.model ?? settingStr("specialistModel")));
-  const modelChoices = computed(() => modelOptions([catalog()], currentModel()), { equals: equalOptions });
+  const currentModel = (): string => {
+    const dest = destination();
+    if (dest === "default") return "";
+    const raw = primary()?.model ?? settingStr("specialistModel");
+    if (dest.startsWith("cli:")) return raw;
+    return pairForDisplay(currentProviderKey(), raw).model;
+  };
+  const modelChoices = computed(
+    () => modelOptions([catalog()], currentModel() !== "" ? currentModel() : undefined),
+    { equals: equalOptions },
+  );
   const catalogEmpty = (): boolean => destination().startsWith("cli:") && catalog().length === 0;
   const cliDetail = (): string => (runtimeHealthMap()[currentRuntime()]?.detail ?? "").trim();
   const modelsBusy = (): boolean => {
@@ -284,13 +300,18 @@ export function SpecialistModelFields(props: {
   const inheritedOrchestrator = (): string => {
     const provider = settingStr("provider") || snapshot().selectedProvider;
     const model = settingStr("model") || snapshot().selectedModel;
-    if (provider === "" && model === "") return t("common.none");
-    if (provider === "") return model;
-    return `${provider} · ${model === "" ? t("common.none") : model}`;
+    const pair = pairForDisplay(provider, model);
+    if (pair.provider === "" && pair.model === "") return t("common.none");
+    if (pair.provider === "") return pair.model;
+    return `${pair.provider} · ${pair.model === "" ? t("common.none") : pair.model}`;
   };
+  const effortProvider = (): string => (destination() === "default" ? "" : currentProviderKey());
+  const effortModel = (): string => (destination() === "default" ? "" : currentModel());
   const levels = stableEffortLevels(
     effortKey,
-    () => (destination() === "default" ? [] : modelEffortsFor(currentProviderKey(), currentModel())),
+    effortProvider,
+    effortModel,
+    () => modelEffortsFor(effortProvider(), effortModel()),
     true,
   );
 
@@ -304,24 +325,20 @@ export function SpecialistModelFields(props: {
     if (!dest) return;
     if (engine === "cli") {
       if (dest === "default") return;
+      // Changing destination clears the model: no runtime default or first model is guessed.
       changeTarget("specialist", 0, {
         runtime: dest,
-        model: runtimeDefault(dest) || currentModel(),
+        model: "",
         engine: "cli",
         ...(current?.effort ? { effort: current.effort } : {}),
       });
     } else {
-      const provider = snapshot().providers.find((p) => p.id === dest) ?? null;
-      const offered = offeredModels(provider, provider?.models);
-      const model = provider !== null && provider.defaultModel !== "" && modelOffered(provider, provider.defaultModel)
-        ? provider.defaultModel
-        : offered[0] ?? offeredModels(provider, providerModelsMap()[dest])[0] ?? "";
       const runtime = [current?.runtime, settingStr("specialistRuntime"), ...snapshot().choices.specialistRuntimes].find(
         (id) => id !== undefined && id !== "" && id !== "default",
       ) ?? "claude";
       changeTarget("specialist", 0, {
         provider: dest,
-        model,
+        model: "",
         engine: "api",
         runtime,
         ...(current?.effort ? { effort: current.effort } : {}),
@@ -329,6 +346,7 @@ export function SpecialistModelFields(props: {
     }
   };
   const setModel = (model: string): void => {
+    if (!destination().startsWith("cli:") && model !== "" && !pairModelValid(currentProviderKey(), model)) return;
     changeTarget("specialist", 0, { ...primary(), model });
     if (!destination().startsWith("cli:")) detectModels();
   };

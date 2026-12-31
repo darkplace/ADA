@@ -1,5 +1,5 @@
 //! Shell-only system metrics and provider balance. Secrets never cross the event boundary.
-use ada_store::{KEYRING_SERVICE, Keyring, KeyringError, provider_account};
+use ada_store::{Keyring, KeyringError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -38,7 +38,9 @@ impl Probes {
         &self,
         action: &'static str,
         provider: String,
+        settings: serde_json::Value,
         ring: Result<Arc<dyn Keyring>, KeyringError>,
+        credential_store: crate::providers::CredentialStore,
         ledger: Option<Value>,
         deliver: impl FnOnce(Value) + Send + 'static,
     ) -> bool {
@@ -80,11 +82,21 @@ impl Probes {
                 let host = crate::platform::sys::hostname();
                 json!({"at": now_ms(), "hostname": host, "cpu": cpu_value, "memory": memory_value, "self": app, "processes": process_rows, "gpus": gpus})
             } else {
+                let ring_ref = ring.as_ref().ok().map(|ring| ring.as_ref());
+                let key = |id: &str| {
+                    crate::providers::resolve_credential(
+                        &settings,
+                        ring_ref,
+                        id,
+                        &crate::providers::KeySources::live(),
+                    )
+                };
                 usage(
                     &provider,
-                    || ring.ok().and_then(|r| r.get(KEYRING_SERVICE, &provider_account(&provider)).ok().flatten()),
+                    || key(&provider),
                     credits,
                     ledger,
+                    Some(&credential_store),
                 )
             };
             deliver(value);
@@ -96,7 +108,9 @@ impl Probes {
     /// per provider, so opening the panel again inside five minutes costs nothing.
     pub fn start_quotas(
         &self,
+        settings: serde_json::Value,
         ring: Result<Arc<dyn Keyring>, KeyringError>,
+        credential_store: crate::providers::CredentialStore,
         deliver: impl FnOnce(Value) + Send + 'static,
     ) -> bool {
         if self
@@ -112,14 +126,20 @@ impl Probes {
             .name(crate::quota::PROBE.into())
             .spawn(move || {
                 let _flight = flight;
-                let key = |provider: &str| {
-                    ring.as_ref().ok().and_then(|ring| {
-                        ring.get(KEYRING_SERVICE, &provider_account(provider))
-                            .ok()
-                            .flatten()
-                    })
+                let key_ring = ring.clone();
+                let key = move |provider: &str| {
+                    crate::providers::resolve_credential(
+                        &settings,
+                        key_ring.as_ref().ok().map(|ring| ring.as_ref()),
+                        provider,
+                        &crate::providers::KeySources::live(),
+                    )
                 };
-                let io = crate::quota::Io::real(crate::quota::now_ms(), Box::new(key));
+                let io = crate::quota::Io::real(
+                    crate::quota::now_ms(),
+                    Some(credential_store),
+                    Box::new(key),
+                );
                 deliver(quotas.probe(&io));
             })
             .is_ok()
@@ -722,13 +742,33 @@ fn system_gpus() -> (Vec<Value>, HashMap<u32, u64>) {
     (gpu_rows_from_report(&report), processes)
 }
 
+fn record_credential(
+    store: Option<&crate::providers::CredentialStore>,
+    provider: &str,
+    credential: &crate::providers::ResolvedCredential,
+    accepted: bool,
+) {
+    let Some(store) = store else { return };
+    let fingerprint = crate::providers::credential_fingerprint(
+        provider,
+        credential.source,
+        &credential.value,
+    );
+    if accepted {
+        store.mark_accepted(provider, credential.source, fingerprint);
+    } else {
+        store.mark_rejected(provider, credential.source, fingerprint);
+    }
+}
+
 fn usage(
     provider: &str,
-    key: impl FnOnce() -> Option<String>,
+    key: impl FnOnce() -> Option<crate::providers::ResolvedCredential>,
     fetch: impl FnOnce(&str) -> Result<Value, String>,
     ledger: Option<Value>,
+    credential_store: Option<&crate::providers::CredentialStore>,
 ) -> Value {
-    let mut value = balance(provider, key, fetch);
+    let mut value = balance(provider, key, fetch, credential_store);
     value["checkedAt"] = json!(now_ms());
     // The local ledger travels with the provider balance: the panel keeps the account card and
     // reads the rolling windows from here while no provider quota source exists.
@@ -740,29 +780,46 @@ fn usage(
 
 fn balance(
     provider: &str,
-    key: impl FnOnce() -> Option<String>,
+    key: impl FnOnce() -> Option<crate::providers::ResolvedCredential>,
     fetch: impl FnOnce(&str) -> Result<Value, String>,
+    credential_store: Option<&crate::providers::CredentialStore>,
 ) -> Value {
     let fail = |error: &str| json!({"provider": provider, "available": false, "error": error});
     if provider != "openrouter" {
         return fail("Provider does not offer a balance endpoint");
     }
-    let Some(key) = key().filter(|k| !k.trim().is_empty()) else {
+    let Some(credential) = key().filter(|credential| !credential.value.trim().is_empty()) else {
         return fail("No provider key available");
     };
-    match fetch(&key) {
+    match fetch(&credential.value) {
         Ok(body) => {
             let numbers = body["data"]["total_credits"]
                 .as_f64()
                 .zip(body["data"]["total_usage"].as_f64());
             match numbers {
                 Some((total, used)) if total.is_finite() && used.is_finite() => {
+                    record_credential(credential_store, provider, &credential, true);
                     json!({"provider": provider, "available": true, "total": total, "used": used, "remaining": total - used})
                 }
                 _ => fail("Invalid credits response"),
             }
         }
-        Err(error) => fail(&error),
+        Err(error) => {
+            let lower = error.to_ascii_lowercase();
+            let auth_rejected = error.contains("HTTP 401")
+                || error.contains("HTTP 403")
+                || lower.contains("unauthorized")
+                || lower.contains("authentication");
+            if auth_rejected {
+                record_credential(credential_store, provider, &credential, false);
+                return fail(&crate::providers::auth_rejection_message(
+                    provider,
+                    credential.source,
+                    Some(if error.contains("403") { 403 } else { 401 }),
+                ));
+            }
+            fail(&error)
+        }
     }
 }
 

@@ -31,21 +31,29 @@ import {
 import {
   clearKey,
   commandCodeCredential,
+  credentialBlocksModel,
+  credentialSendMessage,
+  credentialStatusTip,
   currentProvider,
   isCommandCodeProvider,
   isLang,
   isOpenCodeProvider,
   isSavedDefault,
   keyDraft,
+  MODEL_MAX_CHARS,
   modelDraft,
   modelEffortsFor,
   modelOffered,
   opencodeCliReady,
+  pairForDisplay,
+  pairModelValid,
   providerAvailable,
   providerBusy,
+  providerCredentialRejected,
   providerError,
   providerId,
   providerKeySaved,
+  providerOpenCatalog,
   saveDefault,
   saveSettings,
   selectProvider,
@@ -64,6 +72,7 @@ import { chain, runtimeDefault, runtimeModels, saveChain } from "../workspace";
 import { MoneyRow, SettingChoice } from "./settings/controls";
 import { ChipGroup, SearchableSelect, SelectTrigger, SwitchRow, modelOptions } from "../ui/inputs";
 import { ActionButton, DISABLED, FOCUS, IconButton, InfoHint, round, type MarkName, fmt, fullTip, Tip } from "../ui/kit";
+import { CredentialBadges, CredentialRejectionPanel } from "../ui/credential";
 import { Badge, EmptyNote, EmptyState, ErrorBanner, Fact, Row, SectionCard } from "../ui/surfaces";
 import { Meter } from "../ui/data";
 
@@ -153,12 +162,19 @@ function orchestratorMissing(): string | null {
   if (prov === null) return t("setup.saveNeedProvider");
   if (providerBusy() !== null) return t("settings.saving");
   if (keyDraft().trim() !== "" && !hideKeyRowFor(prov)) return null;
+  if (credentialBlocksModel(prov, modelDraft().trim())) {
+    return credentialSendMessage(prov) || t("providers.rejectedHint");
+  }
   const catalog = catalogFor(prov);
   if (!providerAvailable(prov) && prov.keyRequired && prov.hasKey !== true && !hideKeyRowFor(prov)) {
     return t("setup.saveNeedKey");
   }
-  if (catalog.length === 0) return t("setup.saveNeedCatalog");
   const model = modelDraft().trim();
+  if (providerOpenCatalog(prov.id)) {
+    if (model === "" || model.length > MODEL_MAX_CHARS || !pairModelValid(prov.id, model)) return t("setup.saveNeedModel");
+    return null;
+  }
+  if (catalog.length === 0) return t("setup.saveNeedCatalog");
   if (model === "" || !catalog.includes(model)) return t("setup.saveNeedModel");
   return null;
 }
@@ -356,6 +372,7 @@ function Preferences() {
 /** Key saved / No key needed / No key, from the snapshot's `hasKey` (`null` is a keyring that could not be read). */
 const keyText = (provider: Provider | null): string => {
   if (provider === null) return "";
+  if (providerCredentialRejected(provider)) return t("credentials.state.rejected");
   if (isCommandCodeProvider(provider.id)) {
     return commandCodeCredential(provider) ? t("common.ready") : t("commandcode.credentialMissing");
   }
@@ -386,6 +403,13 @@ function Orchestrator() {
   const usable = (): boolean => snapshot().keyringStatus.available;
   const catalogModels = (): string[] => catalogFor(provider());
   const catalogEmpty = (): boolean => provider() !== null && catalogModels().length === 0;
+  const effortModel = (): string => {
+    const current = provider();
+    if (current === null) return "";
+    const draft = pairForDisplay(current.id, modelDraft()).model.trim();
+    if (draft !== "") return draft;
+    return snapshot().selectedProvider === current.id ? snapshot().selectedModel.trim() : "";
+  };
   const busyModels = (current: Provider | null): boolean =>
     current === null ? false : providerModelsBusy()[current.id] === true;
   const modelError = (): string | null => {
@@ -400,9 +424,9 @@ function Orchestrator() {
   effect(() => {
     const current = provider();
     const draft = modelDraft();
-    const catalog = catalogModels();
+    const valid = draft === "" || (current !== null && pairModelValid(current.id, draft));
     untracked(() => {
-      if (current !== null && draft !== "" && !catalog.includes(draft)) modelDraft.set("");
+      if (current !== null && draft !== "" && !valid) modelDraft.set("");
     });
   });
   // The endpoint field follows the selected provider's stored endpoint when switching providers.
@@ -497,8 +521,11 @@ function Orchestrator() {
     const prov = provider();
     if (prov === null) return false;
     if (keyTyped()) return true;
+    if (credentialBlocksModel(prov, chosenModel())) return false;
     const model = chosenModel();
-    return model !== "" && catalogModels().includes(model);
+    if (model === "" || model.length > MODEL_MAX_CHARS) return false;
+    if (providerOpenCatalog(prov.id)) return pairModelValid(prov.id, model);
+    return catalogModels().includes(model);
   };
   const saveOrchestrator = () => {
     const prov = provider();
@@ -571,6 +598,9 @@ function Orchestrator() {
                   <Text class="text-xs text-muted-foreground" accessibilityLabel="key-status">
                     {keyText(provider())}
                   </Text>
+                  {provider() === null || (provider()!.credentialSource === undefined && provider()!.credentialState === undefined) ? null : (
+                    <CredentialBadges provider={() => provider()!} labelPrefix="setup credential" />
+                  )}
                   {provider() !== null && isOpenCodeProvider(provider()!.id) ? (
                     <Tip tip={fullTip(opencodeCliReady(provider()) ? t("opencode.cliTip") : t("opencode.cliMissingHint"))}>
                       <Badge
@@ -582,9 +612,12 @@ function Orchestrator() {
                     </Tip>
                   ) : null}
                   {provider() !== null && isCommandCodeProvider(provider()!.id) ? (
-                    <InfoHint label={t("settings.apiKey", "setup")} text={t("commandcode.keyTip")} />
+                    <InfoHint label={t("settings.apiKey", "setup")} text={credentialStatusTip(provider()) || t("commandcode.keyTip")} />
                   ) : null}
                 </View>
+                {provider() === null ? null : (
+                  <CredentialRejectionPanel provider={() => provider()!} label="setup-credential-rejected" />
+                )}
                 <Input
                   accessibilityLabel={t("settings.apiKey", "setup")}
                   masked
@@ -616,8 +649,17 @@ function Orchestrator() {
                     compact
                     openKey="setup-orchestrator-model"
                     label={t("settings.model")}
-                    value={provider() === null ? "" : modelDraft()}
-                    options={provider() === null ? [] : modelOptions([catalogModels()])}
+                    value={provider() === null ? "" : pairForDisplay(provider()!.id, modelDraft()).model}
+                    options={
+                      provider() === null
+                        ? []
+                        : modelOptions(
+                            [catalogModels()],
+                            pairForDisplay(provider()!.id, modelDraft()).model !== ""
+                              ? pairForDisplay(provider()!.id, modelDraft()).model
+                              : undefined,
+                          )
+                    }
                     placeholder={t("integrations.local.modelPlaceholder")}
                     disabled={provider() === null}
                     empty={<EmptyNote text={t("setup.orchestratorModelsEmpty")} />}
@@ -661,7 +703,7 @@ function Orchestrator() {
             <SettingChoice
               field="orchestratorEffort"
               label={t("setup.orchestratorEffort")}
-              options={modelEffortsFor(provider()!.id, modelDraft() || snapshot().selectedModel).map((effort) => ({ value: effort, label: effort }))}
+              options={modelEffortsFor(provider()!.id, effortModel()).map((effort) => ({ value: effort, label: effort }))}
             />
           )}
           <View class="flex-row flex-wrap items-center justify-between gap-3 px-5 py-3" accessibilityLabel="orchestrator-save-row">
@@ -740,9 +782,10 @@ const inheritedOrchestrator = (): string => {
   }
   const provider = settingStr("provider") || snapshot().selectedProvider;
   const model = settingStr("model") || snapshot().selectedModel;
-  if (provider === "" && model === "") return t("setup.inheritedNone");
-  if (provider === "") return model;
-  return `${provider} · ${model === "" ? t("common.none") : model}`;
+  const pair = pairForDisplay(provider, model);
+  if (pair.provider === "" && pair.model === "") return t("setup.inheritedNone");
+  if (pair.provider === "") return pair.model;
+  return `${pair.provider} · ${pair.model === "" ? t("common.none") : pair.model}`;
 };
 
 function Specialist() {

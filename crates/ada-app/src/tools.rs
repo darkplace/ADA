@@ -1025,7 +1025,13 @@ fn run_cli(
         .as_deref()
         .is_some_and(openai_compatible_provider);
     let commandcode_key = (runtime == "commandcode")
-        .then(|| commandcode_credential(keyring))
+        .then(|| {
+            commandcode_credential(
+                context.settings,
+                keyring,
+                &crate::providers::KeySources::live(),
+            )
+        })
         .flatten();
     let xai_key = (runtime == "cursor")
         .then(|| {
@@ -1290,7 +1296,7 @@ struct OrchestratorEndpoint {
     api_key: Option<String>,
 }
 
-/// Resolves the orchestrator provider, base URL and keyring key from settings.
+/// Resolves the orchestrator provider, base URL and shared credential from settings.
 fn orchestrator_endpoint(
     settings: Option<&Value>,
     keyring: &dyn ada_store::Keyring,
@@ -1313,14 +1319,14 @@ fn orchestrator_endpoint(
             let base_url = crate::providers::resolve(settings, id)
                 .map(|info| info.base_url)
                 .unwrap_or_default();
-            let api_key = keyring
-                .get(
-                    ada_store::KEYRING_SERVICE,
-                    &ada_store::provider_account(id),
-                )
-                .ok()
-                .flatten()
-                .filter(|key| !key.trim().is_empty());
+            let api_key = crate::providers::resolve_credential(
+                settings,
+                Some(keyring),
+                id,
+                &crate::providers::KeySources::live(),
+            )
+            .map(|credential| credential.value)
+            .filter(|key| !key.trim().is_empty());
             (base_url, api_key)
         }
         None => (String::new(), None),
@@ -1412,17 +1418,18 @@ fn emit_sanitized(
     emit(kind, &summary, payload)
 }
 
-/// Reads the `commandcode` provider key the orchestrator uses (`KEYRING_SERVICE` +
-/// `provider_account("commandcode")`). A keyring failure or an empty value is ignored: the
-/// delegation then runs without a credential and the CLI reports its own authentication error.
-fn commandcode_credential(keyring: &dyn ada_store::Keyring) -> Option<String> {
-    keyring
-        .get(
-            ada_store::KEYRING_SERVICE,
-            &ada_store::provider_account("commandcode"),
-        )
-        .ok()
-        .flatten()
+/// Resolves the shared `commandcode` credential (settings `{env}`, keyring, provider env or CLI
+/// auth). A missing credential or keyring failure is ignored: delegation then runs without one and
+/// the CLI reports its own authentication error.
+fn commandcode_credential(
+    settings: Option<&Value>,
+    keyring: &dyn ada_store::Keyring,
+    sources: &crate::providers::KeySources,
+) -> Option<String> {
+    let empty = Value::Null;
+    let settings = settings.unwrap_or(&empty);
+    crate::providers::resolve_credential(settings, Some(keyring), "commandcode", sources)
+        .map(|credential| credential.value)
         .filter(|key| !key.trim().is_empty())
 }
 
@@ -2581,6 +2588,11 @@ pub(crate) fn specialist_prompt(
     if let Some(zword) = crate::prompt_env::zword_recipe_block(env) {
         prompt.push('\n');
         prompt.push_str(&zword);
+        prompt.push('\n');
+    }
+    if let Some(assets) = crate::prompt_env::game_asset_block(env) {
+        prompt.push('\n');
+        prompt.push_str(&assets);
         prompt.push('\n');
     }
     prompt.push_str(match package.mode {
@@ -4051,6 +4063,28 @@ fn delegation_schema() -> Value {
     })
 }
 
+fn ask_user_properties() -> Value {
+    let question = json!({
+        "prompt":{"type":"string","minLength":1,"maxLength":2000,"description":"The question put to the user."},
+        "reason":{"type":"string","minLength":1,"maxLength":1000,"description":"Why the answer is needed and how it changes the next step."},
+        "kind":{"enum":crate::chat::question::QUESTION_KINDS},
+        "choices":{"type":"array","minItems":2,"maxItems":5,"items":{"type":"string","minLength":1,"maxLength":200},"description":"For `choice`: 2–5 concrete options in order, recommended first; `default` must be one of them."},
+        "default":{"type":["string","number","boolean"],"description":"Sensible default that fits the kind; for `choice` it must be one of the choices."}
+    });
+    json!({
+        "questions":{
+            "type":"array","minItems":1,"maxItems":5,
+            "description":"1–5 independent questions asked together in one 1/N card; each object has the same fields as a single question, recommended option first.",
+            "items":{"type":"object","properties":question.clone(),"required":["prompt","reason","kind","default"],"additionalProperties":false}
+        },
+        "prompt":question["prompt"].clone(),
+        "reason":question["reason"].clone(),
+        "kind":question["kind"].clone(),
+        "choices":question["choices"].clone(),
+        "default":question["default"].clone(),
+    })
+}
+
 pub fn registry() -> Vec<ToolSpec> {
     let env = crate::runtime_env::current();
     let sandbox_kind = if env.sandbox.available {
@@ -4156,7 +4190,7 @@ pub fn registry() -> Vec<ToolSpec> {
         format!("Detected CLI specialist runtimes: {}.", detected_clis.join(", "))
     };
     let delegate_description = format!(
-        "Ask a configured specialist once. {cli_sentence} Detected environment: OS {}; shell {}; sandbox {}. Prefer `context` with a technical brief, objective, and relevant files. To edit files, set `context.mode` to `modify` and choose an available CLI specialist. It edits a copy and returns a patchId if files changed. Pass that patchId to apply_patch to review and apply it. A loose `brief` runs in read mode. OpenAI-compatible providers/local engine credentials are injected by environment (never argv).",
+        "Ask a configured specialist once for deep analysis: reverse engineering, binaries, asset, mesh or protocol formats, packed or embedded data, and large source or evidence investigations. Delegate instead of grinding a binary, format or protocol with dozens of shell probes (`run_command`); use `delegate` for that deep analysis, and `ask_user` for product decisions only the user can settle. {cli_sentence} Detected environment: OS {}; shell {}; sandbox {}. Prefer `context` with a technical brief, objective, and relevant files; never the user's identity, request or motivation. To edit files, set `context.mode` to `modify` and choose an available CLI specialist. It edits a copy and returns a patchId if files changed. Pass that patchId to apply_patch to review and apply it. A loose `brief` runs in read mode. If no target can run, `delegate` returns the real error. OpenAI-compatible providers/local engine credentials are injected by environment (never argv).",
         env.os_label,
         env.shell
             .as_ref()
@@ -4196,16 +4230,21 @@ pub fn registry() -> Vec<ToolSpec> {
         ("propose_patch", "Propose a change to the project's files as a patch the user reviews before anything is written. Each file carries its full new contents, or null to delete it; the diff is computed against the file as it is now. Returns a patchId; call apply_patch with it.", json!({"files":{"type":"array","minItems":1,"maxItems":100,"items":{"type":"object","properties":{"path":{"type":"string","minLength":1,"maxLength":1024},"content":{"type":["string","null"]}},"required":["path","content"],"additionalProperties":false}}})),
         ("apply_patch", "Ask the user to approve a proposed patch and apply it to the project. The user approves or rejects it; a patch this task never proposed, or one that is no longer proposed, is rejected without asking.", json!({"patchId":{"type":"string","minLength":1,"maxLength":128}})),
         ("delegate", delegate_description.as_str(), delegation_schema()),
-        ("ask_user", "Ask the user one question and wait for the answer. Use it only when the answer changes what you do next and neither the request, the files nor the specialist can settle it. Give the reason the answer is needed and a sensible default: the default is used if the user does not answer in time, and a turn allows only a few questions. Returns {\"answer\", \"origin\"}, where origin is \"user\", or \"timeout\"/\"cap\"/\"stopped\" when the default was used.", json!({"prompt":{"type":"string","minLength":1,"maxLength":2000},"reason":{"type":"string","minLength":1,"maxLength":1000},"kind":{"enum":crate::chat::question::QUESTION_KINDS},"choices":{"type":"array","maxItems":10,"items":{"type":"string","minLength":1,"maxLength":200}},"default":{"type":["string","number","boolean"]}})),
+        ("ask_user", "Ask the user one question or a batch of several and wait for the answers. Call it when the next step needs a decision only the user can settle and neither the request, the files nor the specialist can settle it; do not ask for verifiable facts. When several independent decisions are open, batch them in one `ask_user` call with the `questions` array (1–5 question objects, recommended option first) so the user sees one 1/N card instead of sequential cards; otherwise use the single-question fields. For `choice`, give 2–5 concrete options in the given order with the recommended option first, set `default` to one of those options, and give a short `reason`. Every `choice` card always offers a free-text field so the user can write a different path; accept that answer instead of forcing the options. A turn allows at most 5 questions; further questions take their default with origin `cap`, an unanswered question takes its default with origin `timeout`, or `stopped` when the task is cancelled. A default with origin `timeout`/`cap`/`stopped` is never the user's choice: say so honestly. In goal mode an open question pauses auto-continuation. Returns {\"answers\":[{\"questionId\",\"answer\",\"origin\"}]} in the order asked.", ask_user_properties()),
         ("run_tools", "Code Mode: run several read-only filesystem calls in one step. Supports ls {path}, read_file {file_path, offset?, limit?}, grep {pattern, path?, glob?, maxCount?} and glob {pattern, path?}. It cannot write or run commands; use the individual tools for those.", json!({"calls":{"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{"tool":{"enum":["ls","read_file","grep","glob"]},"args":{"type":"object"}},"required":["tool","args"],"additionalProperties":false}}})),
         ("run_code", run_code_description.as_str(), json!({"language":{"enum":["javascript","python"]},"code":{"type":"string","minLength":1,"maxLength":120000},"timeoutSeconds":{"type":"integer","minimum":1,"maximum":300}})),
         ("project_analyses", "List saved specialist analyses for the current project with their metadata, report preview, evidence count, and contract counts (vectors, functions, constants, unknowns, closes).", json!({})),
         ("read_analysis", "Read one saved analysis of the current project, returning its bounded report, evidence, and parsed contract (vectors, functions, constants, unknowns, closes).", json!({"analysisId":{"type":"string","minLength":1,"maxLength":128}})),
+        ("jev_route", "Ask Jev for advisory advice at a fork in approach, scope or order. Send a question, short context and 2–8 unique options (recommended first if you have one). Jev uses only the configured provider and model (no model or endpoint argument) and returns structured probabilities, a recommendation, confidence, provider and model. The answer is advice only: it never edits files, approves a tool call or patch, proves correctness, or replaces the gate, tests or the user's decision. Out-of-bound arguments or a state over the 8192-byte cap are refused without a request. If Jev is disabled or fails, the result is ok:false with the real error; report it honestly.", json!({"question":{"type":"string","minLength":1,"maxLength":2000,"description":"The fork or decision you want advice on."},"context":{"type":"string","maxLength":6000,"description":"Technical context and constraints; never secrets, user identity or motivation."},"options":{"type":"array","minItems":2,"maxItems":8,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":200},"description":"2–8 unique concrete options, recommended option first."}})),
+        ("jev_review", "Ask Jev for an advisory review of a diff or checklist before claiming completion. Send a question, the changes (diff or summary) and 1–20 checklist items. Jev uses only the configured provider and model (no model or endpoint argument) and returns a pass/revise/block verdict with structured probabilities, confidence, provider and model. The answer is advice only: it never edits files, approves a tool call or patch, proves correctness, or replaces the gate, tests or the user's decision. Out-of-bound arguments or a state over the 8192-byte cap are refused without a request. If Jev is disabled or fails, the result is ok:false with the real error; report it honestly.", json!({"question":{"type":"string","minLength":1,"maxLength":2000,"description":"What the review must judge."},"changes":{"type":"string","maxLength":6000,"description":"The diff or summary under review; never secrets or user identity."},"checklist":{"type":"array","minItems":1,"maxItems":20,"items":{"type":"string","minLength":1,"maxLength":500},"description":"1–20 concrete checklist items to verify."}})),
     ].into_iter().map(|(name, description, properties)| {
         let required: Vec<String> = match name {
             // Either `context` or the loose `brief`; the call is refused when it carries neither.
             "delegate" | "project_analyses" => Vec::new(),
-            "ask_user" => vec!["prompt".into(), "reason".into(), "kind".into(), "default".into()],
+            // Either the legacy single question or a `questions` batch; validated at runtime.
+            "ask_user" => Vec::new(),
+            "jev_route" => vec!["question".into(), "context".into(), "options".into()],
+            "jev_review" => vec!["question".into(), "changes".into(), "checklist".into()],
             "run_code" => vec!["language".into(), "code".into()],
             "run_command" => vec!["command".into()],
             _ => properties
@@ -4213,25 +4252,67 @@ pub fn registry() -> Vec<ToolSpec> {
                 .map(|obj| obj.keys().cloned().collect())
                 .unwrap_or_default(),
         };
-        ToolSpec { kind: "function".into(), function: FunctionSpec { name: name.into(), description: description.into(), parameters: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}) } }
+        let mut parameters = json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
+        if name == "ask_user" {
+            parameters["anyOf"] = json!([
+                {"required":["questions"]},
+                {"required":["prompt","reason","kind","default"]}
+            ]);
+        }
+        ToolSpec { kind: "function".into(), function: FunctionSpec { name: name.into(), description: description.into(), parameters } }
     }).collect()
+}
+
+/// Which execution route a turn runs on: the host's native tool loop, or an external CLI that owns
+/// its own tool loop and never reaches the host's question broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnRoute {
+    /// The host executes the turn's tools and can reach the user question broker.
+    Native,
+    /// An external CLI runs its own tool loop: no local tool loop, so `ask_user` is not offered.
+    Cli,
 }
 
 /// The tools one turn offers. Code Mode replaces the direct reads with the batch tool and adds the
 /// script tool (legacy `agent.ts:479` and `codeModeMiddleware` at `agent.ts:275-295`): the model
 /// never sees both sets at once.
 pub fn turn_tools(code_mode: bool) -> Vec<ToolSpec> {
-    turn_tools_with(code_mode, Vec::new())
+    turn_tools_for_route(code_mode, Vec::new(), TurnRoute::Native, true)
 }
 
-/// [`turn_tools`] plus the plugin tools the turn collected (phase P4). A plugin name always starts
-/// with `plugin__`, so appending can never shadow a native tool; the plugin plan is what keeps two
-/// plugins from landing on the same name.
+/// [`turn_tools`] for the native tool-loop route plus the plugin tools the turn collected (phase
+/// P4). A plugin name always starts with `plugin__`, so appending can never shadow a native tool;
+/// the plugin plan is what keeps two plugins from landing on the same name.
 pub fn turn_tools_with(code_mode: bool, plugins: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    turn_tools_for_route(code_mode, plugins, TurnRoute::Native, true)
+}
+
+/// [`turn_tools_with`] for a route. `ask_user`, `delegate` and the Jev advisory tools
+/// (`jev_route`, `jev_review`) are advertised only on the native tool loop where the host can
+/// reach the user broker, the specialist and Jev; the CLI route has no local tool loop and omits
+/// all of them. On the native route the Jev tools are omitted when `jevEnabled` is false. The
+/// complete [`registry`] stays available for recorded-call dispatch.
+pub fn turn_tools_for_route(
+    code_mode: bool,
+    plugins: Vec<ToolSpec>,
+    route: TurnRoute,
+    jev_enabled: bool,
+) -> Vec<ToolSpec> {
     let mut tools: Vec<ToolSpec> = registry()
         .into_iter()
         .filter(|spec| {
             let name = spec.function.name.as_str();
+            if route == TurnRoute::Cli
+                && matches!(name, "ask_user" | "delegate" | "jev_route" | "jev_review")
+            {
+                return false;
+            }
+            if route == TurnRoute::Native
+                && !jev_enabled
+                && matches!(name, "jev_route" | "jev_review")
+            {
+                return false;
+            }
             if code_mode {
                 !matches!(name, "read_file" | "list_dir" | "search_text")
             } else {
@@ -4284,6 +4365,10 @@ pub struct ToolRuntime {
     /// Wall-clock limit of `run_command`; set from `settings.timeoutMinutes` by the shell.
     command_timeout: Duration,
     mode: PermissionMode,
+    /// Overrides the derived ADA tools roots (tests and deterministic callers).
+    tools_roots: Option<Vec<PathBuf>>,
+    /// Overrides the runtime home used to expand `~` in executed program paths (tests).
+    command_home: Option<PathBuf>,
     pub allowances: Allowances,
 }
 pub(crate) fn has_grant_key(allowances: &Allowances, key: &str) -> bool {
@@ -4322,11 +4407,34 @@ impl ToolRuntime {
             code_mode: false,
             command_timeout: Duration::from_secs(60),
             mode: mode.effective(),
+            tools_roots: None,
+            command_home: None,
             allowances: Allowances::default(),
         })
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    /// Overrides the derived ADA tools roots for deterministic tests.
+    pub fn set_tools_roots(&mut self, roots: Vec<PathBuf>) {
+        self.tools_roots = Some(roots);
+    }
+    /// Overrides the runtime home used to expand `~` in commands (tests).
+    pub fn set_command_home(&mut self, home: PathBuf) {
+        self.command_home = Some(home);
+    }
+    fn shell_exemption_context(&self) -> ExemptionContext {
+        let data_dir = command_data_dir(&self.run_home)
+            .map(Path::to_path_buf)
+            .or_else(|| ada_store::data_dir_from_env().ok());
+        let mut context = runtime_exemption_context(&self.root, data_dir.as_deref());
+        if let Some(roots) = &self.tools_roots {
+            context.tools_roots = roots.clone();
+        }
+        if let Some(home) = &self.command_home {
+            context.home = Some(home.clone());
+        }
+        context
     }
     /// Registers an optional read-only source root outside the project folder. Non-directories,
     /// unresolvable paths and paths equal to or inside the project root are ignored.
@@ -4382,7 +4490,8 @@ impl ToolRuntime {
     pub fn audit_category(&self, call: &ToolCall) -> Category {
         match Operation::parse(call, &self.run_home) {
             Ok(Operation::Shell { command, .. }) => {
-                shell_category_in(&self.root, command_data_dir(&self.run_home), &command)
+                let context = self.shell_exemption_context();
+                shell_category_with(&context, &command)
                     .ok()
                     .flatten()
                     .unwrap_or(Category::ShellImportant)
@@ -4465,7 +4574,8 @@ impl ToolRuntime {
             _ => {}
         }
         let category = if let Operation::Shell { command, harness } = op {
-            match shell_category_in(&self.root, command_data_dir(&self.run_home), command) {
+            let context = self.shell_exemption_context();
+            match shell_category_with(&context, command) {
                 Ok(None) if harness.is_some() => Some(Category::ShellImportant),
                 Ok(category) => category,
                 Err(e) => return Permission::Deny(e),
@@ -4679,7 +4789,17 @@ impl ToolRuntime {
             self.execute(op, cancel)
         })();
         emit(event(
-            if allowed { "finished" } else { "denied" },
+            if allowed {
+                if result.is_ok() {
+                    "completed"
+                } else if cancel.load(Ordering::Acquire) {
+                    "cancelled"
+                } else {
+                    "failed"
+                }
+            } else {
+                "failed"
+            },
             match &result {
                 Ok(_) => "Tool completed",
                 Err(_) if allowed => "Tool failed",
@@ -5230,6 +5350,8 @@ pub(crate) fn registry_name(name: &str) -> &str {
         "run_code" => "run_code",
         "project_analyses" => "project_analyses",
         "read_analysis" => "read_analysis",
+        "jev_route" => "jev_route",
+        "jev_review" => "jev_review",
         _ if crate::integrations::research::is_research_tool(name) => name,
         _ if crate::integrations::idapro::short_name(name).is_some() => name,
         // A plugin tool keeps its own name: it is the only label that says which plugin ran.
@@ -5332,19 +5454,783 @@ fn secret_segment(segment: &str) -> bool {
         || lower.ends_with(".keyring")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedWord {
+    text: String,
+    unresolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanToken {
+    text: String,
+    exempt: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LexPath {
+    root: String,
+    components: Vec<String>,
+}
+
+impl LexPath {
+    fn to_path_buf(&self, os: TargetOs) -> PathBuf {
+        if os == TargetOs::Windows {
+            let mut text = if self.root == "\\" {
+                String::from("\\")
+            } else {
+                self.root.clone()
+            };
+            if !self.components.is_empty() {
+                if !text.ends_with('\\') {
+                    text.push('\\');
+                }
+                text.push_str(&self.components.join("\\"));
+            }
+            PathBuf::from(text)
+        } else {
+            let mut text = String::from("/");
+            text.push_str(&self.components.join("/"));
+            PathBuf::from(text)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ExemptionContext {
+    os: TargetOs,
+    cwd: PathBuf,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+    userprofile: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    tools_roots: Vec<PathBuf>,
+}
+
+impl ExemptionContext {
+    fn is_exempt_program(&self, word: &ParsedWord) -> bool {
+        !word.unresolved && self.program_inside_tools_root(&word.text)
+    }
+
+    fn windows_env_var(&self, name: &str) -> Option<String> {
+        let value = match name.to_ascii_uppercase().as_str() {
+            "APPDATA" => self.appdata.clone(),
+            "LOCALAPPDATA" => self.local_appdata.clone(),
+            "USERPROFILE" => self.userprofile.clone().or_else(|| self.home.clone()),
+            "HOME" => self.home.clone().or_else(|| self.userprofile.clone()),
+            _ => None,
+        }?;
+        Some(value.to_string_lossy().into_owned())
+    }
+
+    fn expand_windows_percent(&self, text: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = text;
+        loop {
+            let Some(start) = rest.find('%') else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('%') else {
+                return None;
+            };
+            let name = &after[..end];
+            if name.is_empty() {
+                out.push('%');
+                rest = &after[end + 1..];
+                continue;
+            }
+            out.push_str(&self.windows_env_var(name)?);
+            rest = &after[end + 1..];
+        }
+        Some(out)
+    }
+
+    fn program_inside_tools_root(&self, raw: &str) -> bool {
+        let text = strip_matching_quotes(raw);
+        if text.is_empty() || text.contains('\0') || text.contains('$') || text.contains('`') {
+            return false;
+        }
+        let expanded = if self.os == TargetOs::Windows && text.contains('%') {
+            match self.expand_windows_percent(text) {
+                Some(expanded) => expanded,
+                None => return false,
+            }
+        } else {
+            text.to_owned()
+        };
+        let expanded = if expanded == "~"
+            || expanded.starts_with("~/")
+            || (self.os == TargetOs::Windows && expanded.starts_with("~\\"))
+        {
+            let Some(home) = self.home.as_ref() else {
+                return false;
+            };
+            let home_text = home.to_string_lossy().into_owned();
+            if expanded == "~" {
+                home_text
+            } else {
+                format!(
+                    "{}{}",
+                    home_text.trim_end_matches(|c| c == '/' || c == '\\'),
+                    &expanded[1..]
+                )
+            }
+        } else if expanded.starts_with('~') {
+            return false;
+        } else {
+            expanded
+        };
+        let cwd_text = self.cwd.to_string_lossy().into_owned();
+        let Some(cwd) = parse_lex_path(&cwd_text, self.os, None) else {
+            return false;
+        };
+        if !lex_root_is_absolute(&cwd.root, self.os) {
+            return false;
+        }
+        let Some(candidate) = parse_lex_path(&expanded, self.os, Some(&cwd)) else {
+            return false;
+        };
+        let case_insensitive = matches!(self.os, TargetOs::Windows | TargetOs::MacOs);
+        let check_fs = target_matches_host(self.os);
+        let candidate_on_disk = check_fs.then(|| candidate.to_path_buf(self.os));
+        let data_on_disk = self.data_dir.as_ref().and_then(|dir| {
+            parse_lex_path(&dir.to_string_lossy(), self.os, Some(&cwd))
+                .map(|lex| lex.to_path_buf(self.os))
+        });
+        for root in &self.tools_roots {
+            let Some(root_lex) = parse_lex_path(&root.to_string_lossy(), self.os, None) else {
+                continue;
+            };
+            if !lex_root_is_absolute(&root_lex.root, self.os) {
+                continue;
+            }
+            if !lex_strictly_inside(&candidate, &root_lex, case_insensitive) {
+                continue;
+            }
+            if !check_fs {
+                return true;
+            }
+            let Some(candidate_path) = &candidate_on_disk else {
+                continue;
+            };
+            let root_path = root_lex.to_path_buf(self.os);
+            let Some(root_resolved) = resolved_with_existing_ancestor(&root_path) else {
+                continue;
+            };
+            let Some(candidate_resolved) = resolved_with_existing_ancestor(candidate_path) else {
+                continue;
+            };
+            if let Some(data_path) = &data_on_disk {
+                let data_resolved = resolved_with_existing_ancestor(data_path)
+                    .unwrap_or_else(|| data_path.clone());
+                if root_resolved == data_resolved
+                    || path_within(&root_resolved, &data_resolved, self.os)
+                {
+                    continue;
+                }
+            }
+            if path_within(&root_resolved, &candidate_resolved, self.os) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn strip_matching_quotes(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 {
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+            return &text[1..text.len() - 1];
+        }
+    }
+    text
+}
+
+fn target_matches_host(os: TargetOs) -> bool {
+    match os {
+        TargetOs::Windows => cfg!(windows),
+        TargetOs::Linux | TargetOs::MacOs | TargetOs::Other => cfg!(unix),
+    }
+}
+
+fn lex_root_is_absolute(root: &str, os: TargetOs) -> bool {
+    match os {
+        TargetOs::Windows => root.ends_with(':'),
+        TargetOs::Linux | TargetOs::MacOs | TargetOs::Other => root == "/",
+    }
+}
+
+fn split_lex_components(existing: &[String], rest: &str, os: TargetOs) -> Vec<String> {
+    let mut components: Vec<String> = existing.to_vec();
+    for part in rest.split(|c: char| {
+        if os == TargetOs::Windows {
+            c == '/' || c == '\\'
+        } else {
+            c == '/'
+        }
+    }) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                components.pop();
+            }
+            other => components.push(other.to_owned()),
+        }
+    }
+    components
+}
+
+fn parse_lex_path(text: &str, os: TargetOs, base: Option<&LexPath>) -> Option<LexPath> {
+    let (root, rest) = if os == TargetOs::Windows {
+        let bytes = text.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let root = format!("{}:", (bytes[0] as char).to_ascii_lowercase());
+            let rest = &text[2..];
+            if !rest.is_empty() && !rest.starts_with('/') && !rest.starts_with('\\') {
+                return None;
+            }
+            (root, rest)
+        } else if text.starts_with('/') || text.starts_with('\\') {
+            ("\\".to_owned(), &text[1..])
+        } else if let Some(base) = base {
+            let mut result = base.clone();
+            result.components = split_lex_components(&result.components, text, os);
+            return Some(result);
+        } else {
+            return None;
+        }
+    } else if let Some(rest) = text.strip_prefix('/') {
+        ("/".to_owned(), rest)
+    } else if let Some(base) = base {
+        let mut result = base.clone();
+        result.components = split_lex_components(&result.components, text, os);
+        return Some(result);
+    } else {
+        return None;
+    };
+    let components = split_lex_components(&[], rest, os);
+    Some(LexPath { root, components })
+}
+
+fn lex_eq(a: &str, b: &str, case_insensitive: bool) -> bool {
+    if case_insensitive {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn lex_strictly_inside(candidate: &LexPath, root: &LexPath, case_insensitive: bool) -> bool {
+    lex_eq(&candidate.root, &root.root, case_insensitive)
+        && candidate.components.len() > root.components.len()
+        && root
+            .components
+            .iter()
+            .zip(&candidate.components)
+            .all(|(root_part, candidate_part)| {
+                lex_eq(root_part, candidate_part, case_insensitive)
+            })
+}
+
+fn resolved_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut probe = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(_) => {
+                let resolved = probe.canonicalize().ok()?;
+                let mut full = resolved;
+                for part in suffix.iter().rev() {
+                    full.push(part);
+                }
+                return Some(full);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let name = probe.file_name()?.to_os_string();
+                let parent = probe.parent()?;
+                if parent == probe {
+                    return None;
+                }
+                suffix.push(name);
+                probe = parent.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn path_within(root: &Path, path: &Path, os: TargetOs) -> bool {
+    if os == TargetOs::Windows {
+        sandbox::windows_path_is_within(root, path)
+    } else {
+        path.starts_with(root)
+    }
+}
+
+fn parse_shell_segments(
+    command: &str,
+    os: TargetOs,
+) -> Result<Vec<Vec<ParsedWord>>, &'static str> {
+    if command.contains('\0') {
+        return Err("Command contains NUL");
+    }
+    if command.chars().count() > 65_536 {
+        return Err("Command exceeds 65536 characters");
+    }
+    let mut segments: Vec<Vec<ParsedWord>> = Vec::new();
+    let mut words: Vec<ParsedWord> = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut word_unresolved = false;
+    let mut quote = None;
+    let mut backtick_open = false;
+    let mut substitution_pending = false;
+    let mut chars = command.chars().peekable();
+    let is_word_separator = |c: char| {
+        c.is_whitespace()
+            || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`')
+    };
+    let is_command_separator = |c: char| matches!(c, ';' | '|' | '&' | '\n' | '\r');
+    let flush_word = |words: &mut Vec<ParsedWord>,
+                      word: &mut String,
+                      started: &mut bool,
+                      unresolved: &mut bool| {
+        if *started {
+            words.push(ParsedWord {
+                text: std::mem::take(word),
+                unresolved: *unresolved,
+            });
+            *started = false;
+            *unresolved = false;
+        }
+    };
+    let flush_segment = |segments: &mut Vec<Vec<ParsedWord>>, words: &mut Vec<ParsedWord>| {
+        if !words.is_empty() {
+            segments.push(std::mem::take(words));
+        }
+    };
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' && os != TargetOs::Windows {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            } else {
+                if q == '"' && c == '`' {
+                    word_unresolved = true;
+                }
+                word.push(c);
+            }
+        } else if c == '\'' || c == '"' {
+            if !started {
+                started = true;
+                word_unresolved = substitution_pending;
+                substitution_pending = false;
+            }
+            quote = Some(c);
+        } else if c == '\\' && os != TargetOs::Windows {
+            if !started {
+                started = true;
+                word_unresolved = substitution_pending;
+                substitution_pending = false;
+            }
+            if let Some(next) = chars.next() {
+                word.push(next);
+            }
+        } else if c == '`' {
+            flush_word(&mut words, &mut word, &mut started, &mut word_unresolved);
+            if !backtick_open {
+                substitution_pending = true;
+            }
+            backtick_open = !backtick_open;
+        } else if is_command_separator(c) {
+            flush_word(&mut words, &mut word, &mut started, &mut word_unresolved);
+            flush_segment(&mut segments, &mut words);
+        } else if is_word_separator(c) {
+            flush_word(&mut words, &mut word, &mut started, &mut word_unresolved);
+        } else {
+            if !started {
+                started = true;
+                word_unresolved = substitution_pending;
+                substitution_pending = false;
+            }
+            word.push(c);
+        }
+    }
+    flush_word(&mut words, &mut word, &mut started, &mut word_unresolved);
+    flush_segment(&mut segments, &mut words);
+    Ok(segments)
+}
+
+fn push_scan_word(word: &str, exempt: bool, out: &mut Vec<ScanToken>) {
+    for part in word.split_whitespace() {
+        if !part.is_empty() {
+            out.push(ScanToken {
+                text: part.to_owned(),
+                exempt,
+            });
+        }
+    }
+}
+
+fn is_assignment_word(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn first_program_index(words: &[ParsedWord]) -> Option<usize> {
+    words.iter().position(|word| !is_assignment_word(&word.text))
+}
+
+fn program_basename(word: &str) -> String {
+    let base = word
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(word)
+        .trim_matches(|c| c == '\'' || c == '"');
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+}
+
+fn wrapped_program_index(words: &[ParsedWord], index: usize) -> Option<usize> {
+    let launcher = program_basename(&words[index].text);
+    if !matches!(
+        launcher.as_str(),
+        "env" | "nice" | "stdbuf" | "timeout" | "xargs" | "nohup" | "exec" | "command" | "time"
+    ) {
+        return None;
+    }
+    let mut j = index + 1;
+    match launcher.as_str() {
+        "env" => {
+            while j < words.len() {
+                let word = &words[j].text;
+                if word == "--" {
+                    j += 1;
+                    break;
+                }
+                if is_assignment_word(word) {
+                    j += 1;
+                    continue;
+                }
+                if word.starts_with('-') {
+                    let takes_value = matches!(
+                        word.as_str(),
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    );
+                    j += if takes_value { 2 } else { 1 };
+                    continue;
+                }
+                break;
+            }
+        }
+        "nice" => {
+            while j < words.len() {
+                let word = &words[j].text;
+                if word == "--" {
+                    j += 1;
+                    break;
+                }
+                if !word.starts_with('-') || word == "-" {
+                    break;
+                }
+                let takes_value = matches!(word.as_str(), "-n" | "--adjustment");
+                j += if takes_value { 2 } else { 1 };
+            }
+        }
+        "stdbuf" => {
+            while j < words.len() {
+                let word = &words[j].text;
+                if word == "--" {
+                    j += 1;
+                    break;
+                }
+                if word == "-" || !word.starts_with('-') {
+                    break;
+                }
+                let takes_value = matches!(word.as_str(), "-i" | "-o" | "-e");
+                j += if takes_value { 2 } else { 1 };
+            }
+        }
+        "timeout" => {
+            while j < words.len() {
+                let word = &words[j].text;
+                if word == "--" {
+                    j += 1;
+                    break;
+                }
+                if word == "-" || !word.starts_with('-') {
+                    break;
+                }
+                let takes_value = matches!(
+                    word.as_str(),
+                    "-k" | "--kill-after" | "-s" | "--signal"
+                );
+                j += if takes_value { 2 } else { 1 };
+            }
+            if j < words.len() {
+                j += 1;
+            }
+        }
+        "xargs" => {
+            while j < words.len() {
+                let word = &words[j].text;
+                if word == "--" {
+                    j += 1;
+                    break;
+                }
+                if word == "-" || !word.starts_with('-') {
+                    break;
+                }
+                let takes_value = matches!(
+                    word.as_str(),
+                    "-n" | "-P" | "-I" | "-d" | "-E" | "-L" | "-s" | "-a" | "-R"
+                );
+                j += if takes_value { 2 } else { 1 };
+            }
+        }
+        "nohup" => {
+            while j < words.len() && words[j].text.starts_with('-') {
+                if words[j].text == "--" {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+        }
+        "exec" | "command" | "time" => {
+            while j < words.len() {
+                let word = &words[j].text;
+                if word == "--" {
+                    j += 1;
+                    break;
+                }
+                if word == "-" || !word.starts_with('-') {
+                    break;
+                }
+                if launcher == "exec" && word == "-a" {
+                    j += 2;
+                    continue;
+                }
+                if launcher == "command" && (word == "-v" || word == "-V") {
+                    return None;
+                }
+                j += 1;
+            }
+        }
+        _ => return None,
+    }
+    (j < words.len()).then_some(j)
+}
+
+fn exempt_program_indices(context: &ExemptionContext, words: &[ParsedWord]) -> Vec<usize> {
+    let mut exempt = Vec::new();
+    let Some(mut index) = first_program_index(words) else {
+        return exempt;
+    };
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > 8 || index >= words.len() {
+            break;
+        }
+        if context.is_exempt_program(&words[index]) && !exempt.contains(&index) {
+            exempt.push(index);
+        }
+        match wrapped_program_index(words, index) {
+            Some(next) if next > index && next < words.len() => index = next,
+            _ => break,
+        }
+    }
+    exempt
+}
+
+fn nested_shell_payloads(words: &[ParsedWord]) -> Vec<(usize, String)> {
+    let mut payloads = Vec::new();
+    let Some(mut index) = first_program_index(words) else {
+        return payloads;
+    };
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if steps > 8 || index >= words.len() {
+            break;
+        }
+        let name = program_basename(&words[index].text);
+        let mut payload_index = None;
+        if matches!(
+            name.as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "mksh"
+        ) {
+            let mut j = index + 1;
+            while j < words.len() {
+                let arg = &words[j].text;
+                if arg == "--" {
+                    j += 1;
+                    continue;
+                }
+                if arg == "-c"
+                    || (arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg.len() > 1
+                        && arg[1..].contains('c'))
+                {
+                    if j + 1 < words.len() {
+                        payload_index = Some(j + 1);
+                    }
+                    break;
+                }
+                if !arg.starts_with('-') {
+                    break;
+                }
+                j += 1;
+            }
+        } else if name == "cmd" {
+            let mut j = index + 1;
+            while j < words.len() {
+                let lower = words[j].text.to_ascii_lowercase();
+                if matches!(lower.as_str(), "/c" | "/k" | "-c") {
+                    if j + 1 < words.len() {
+                        payload_index = Some(j + 1);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        } else if matches!(name.as_str(), "pwsh" | "powershell") {
+            let mut j = index + 1;
+            while j < words.len() {
+                let lower = words[j].text.to_ascii_lowercase();
+                if matches!(lower.as_str(), "-command" | "-c" | "/command" | "/c") {
+                    if j + 1 < words.len() {
+                        payload_index = Some(j + 1);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if let Some(payload) = payload_index {
+            payloads.push((payload, words[payload].text.clone()));
+        }
+        match wrapped_program_index(words, index) {
+            Some(next) if next > index && next < words.len() => index = next,
+            _ => break,
+        }
+    }
+    payloads
+}
+
+const MAX_SHELL_DEPTH: usize = 16;
+
+fn collect_shell_scan(
+    context: &ExemptionContext,
+    segments: &[Vec<ParsedWord>],
+    out: &mut Vec<ScanToken>,
+    depth: usize,
+) {
+    if depth > MAX_SHELL_DEPTH {
+        for segment in segments {
+            for word in segment {
+                push_scan_word(&word.text, false, out);
+            }
+        }
+        return;
+    }
+    for words in segments {
+        let exempt_indices = exempt_program_indices(context, words);
+        let nested = nested_shell_payloads(words);
+        for (index, word) in words.iter().enumerate() {
+            if let Some((_, payload)) = nested.iter().find(|(payload_index, _)| *payload_index == index)
+            {
+                if !word.unresolved
+                    && let Ok(inner) = parse_shell_segments(payload, context.os)
+                    && !inner.is_empty()
+                {
+                    collect_shell_scan(context, &inner, out, depth + 1);
+                    continue;
+                }
+                push_scan_word(&word.text, false, out);
+                continue;
+            }
+            push_scan_word(&word.text, exempt_indices.contains(&index), out);
+        }
+    }
+}
+
+fn runtime_exemption_context(root: &Path, data_dir: Option<&Path>) -> ExemptionContext {
+    let os = TargetOs::current();
+    let dirs = crate::platform::dirs::Dirs::here();
+    let resolved_data = data_dir
+        .map(Path::to_path_buf)
+        .or_else(|| ada_store::data_dir_from_env().ok());
+    let tools_roots = sandbox::current_ada_tools_roots_for_data_dir(resolved_data.as_deref());
+    ExemptionContext {
+        os,
+        cwd: root.to_path_buf(),
+        home: dirs.home.clone(),
+        appdata: dirs.data.clone(),
+        local_appdata: dirs.cache.clone(),
+        userprofile: dirs.home,
+        data_dir: resolved_data,
+        tools_roots,
+    }
+}
+
+fn shell_category_with(
+    context: &ExemptionContext,
+    command: &str,
+) -> Result<Option<Category>, &'static str> {
+    let segments = parse_shell_segments(command, context.os)?;
+    if segments.is_empty() {
+        return Err("Command is empty");
+    }
+    let mut scan = Vec::new();
+    collect_shell_scan(context, &segments, &mut scan, 0);
+    hard_shell_denials(context, command, &scan)?;
+    let network = scan.iter().any(|token| {
+        let name = token_basename(&token.text).to_ascii_lowercase();
+        matches!(name.as_str(), "curl" | "wget")
+    });
+    Ok(network.then_some(Category::Network))
+}
+
+fn is_ada_data_path_locator(token: &str) -> bool {
+    matches!(
+        token,
+        ".config/ada" | "library/application support/ada" | "appdata" | "userprofile"
+    )
+}
+
 /// Minimal hard denials checked before the sandbox is started. Everything else runs inside the
 /// OS sandbox. Sensitive programs/paths/tokens are centralized per OS in `platform::sandbox`.
 fn hard_shell_denials(
-    root: &Path,
-    data_dir: Option<&Path>,
+    context: &ExemptionContext,
     command: &str,
-    tokens: &[String],
+    tokens: &[ScanToken],
 ) -> Result<(), &'static str> {
-    let os = TargetOs::current();
+    let os = context.os;
     let privilege = sandbox::privilege_programs(os);
     let basenames: Vec<String> = tokens
         .iter()
-        .map(|token| token_basename(token).to_ascii_lowercase())
+        .map(|token| token_basename(&token.text).to_ascii_lowercase())
         .collect();
     if basenames
         .iter()
@@ -5366,16 +6252,13 @@ fn hard_shell_denials(
     }
     let lower_tokens: Vec<String> = tokens
         .iter()
-        .map(|token| token.to_ascii_lowercase())
+        .map(|token| token.text.to_ascii_lowercase())
         .collect();
     let dangerous_path = |token: &str| {
         matches!(
             token,
-            "/" | "/*" | "~" | "~/" | "$home" | "${home}" | "$home/" | "${home}/"
-        ) || sandbox::dangerous_root_prefixes(os)
-            .iter()
-            .filter(|prefix| **prefix != "/")
-            .any(|prefix| token.starts_with(prefix))
+            "~" | "~/" | "$home" | "${home}" | "$home/" | "${home}/"
+        ) || sandbox::is_dangerous_destructive_target(token, os)
     };
     if basenames.iter().any(|name| name == "dd")
         && lower_tokens
@@ -5413,14 +6296,17 @@ fn hard_shell_denials(
     {
         return Err("Privilege escalation or destructive system command is hard-denied");
     }
-    let root_display = root
+    let root_display = context
+        .cwd
         .canonicalize()
-        .unwrap_or_else(|_| root.to_path_buf())
+        .unwrap_or_else(|_| context.cwd.clone())
         .display()
         .to_string()
         .to_ascii_lowercase();
-    let data_display = data_dir
-        .and_then(|dir| dir.canonicalize().ok().or_else(|| Some(dir.to_path_buf())))
+    let data_display = context
+        .data_dir
+        .as_ref()
+        .and_then(|dir| dir.canonicalize().ok().or_else(|| Some(dir.clone())))
         .map(|dir| dir.display().to_string().to_ascii_lowercase());
     let split_secret = |text: &str| -> bool {
         text.split(|c: char| {
@@ -5450,12 +6336,13 @@ fn hard_shell_denials(
         .any(secret_segment)
     };
     let sensitive_tokens = sandbox::sensitive_shell_tokens(os);
-    for token in &lower_tokens {
+    for (scan, token) in tokens.iter().zip(&lower_tokens) {
+        let exempt = scan.exempt;
         let in_project = !root_display.is_empty() && token.starts_with(&root_display);
         if token.contains("ada.db") {
             return Err("Access to secrets or ADA data is hard-denied");
         }
-        if !in_project {
+        if !in_project && !exempt {
             if token.contains(".config/ada")
                 || data_display
                     .as_deref()
@@ -5465,9 +6352,11 @@ fn hard_shell_denials(
             }
         }
         if let Some(sensitive) = sensitive_tokens.iter().find(|sensitive| {
-            !matches!(**sensitive, ".config/ada" | "ada.db") && token.contains(**sensitive)
+            !matches!(**sensitive, ".config/ada" | "ada.db")
+                && token.contains(**sensitive)
+                && !(exempt && is_ada_data_path_locator(*sensitive))
         }) {
-            return Err(if matches!(*sensitive, "/proc" | "/sys" | "/tmp/.x11-unix") {
+            return Err(if matches!(*sensitive, "/proc" | "/sys") {
                 "Access to sensitive system paths is hard-denied"
             } else {
                 "Access to secrets or ADA data is hard-denied"
@@ -5478,11 +6367,25 @@ fn hard_shell_denials(
         }
     }
     let normalized = lower_tokens.join(" ");
+    let normalized_without_exempt = tokens
+        .iter()
+        .zip(&lower_tokens)
+        .filter(|(scan, _)| !scan.exempt)
+        .map(|(_, token)| token.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
     if sensitive_tokens.iter().any(|sensitive| {
-        !matches!(
+        if is_ada_data_path_locator(*sensitive) {
+            !matches!(*sensitive, ".config/ada" | "library/application support/ada")
+                && normalized_without_exempt.contains(sensitive)
+        } else if matches!(
             *sensitive,
             ".config/ada" | "ada.db" | "library/application support/ada"
-        ) && normalized.contains(sensitive)
+        ) {
+            false
+        } else {
+            normalized.contains(sensitive)
+        }
     }) {
         return Err("Access to secrets or ADA data is hard-denied");
     }
@@ -5500,29 +6403,6 @@ fn command_data_dir(run_home: &Path) -> Option<&Path> {
         .flatten()
 }
 
-fn shell_category_in(
-    root: &Path,
-    data_dir: Option<&Path>,
-    command: &str,
-) -> Result<Option<Category>, &'static str> {
-    let tokens = shell_words(command)?;
-    // Quoted payloads (`sh -c 'sudo true'`) are scanned word by word too so a wrapper cannot hide
-    // a hard-denied program inside a quoted command string.
-    let mut scan = Vec::new();
-    for token in &tokens {
-        for part in token.split_whitespace() {
-            if !part.is_empty() {
-                scan.push(part.to_owned());
-            }
-        }
-    }
-    hard_shell_denials(root, data_dir, command, &scan)?;
-    let network = scan.iter().any(|token| {
-        let name = token_basename(token).to_ascii_lowercase();
-        matches!(name.as_str(), "curl" | "wget")
-    });
-    Ok(network.then_some(Category::Network))
-}
 
 
 /// Extracts and removes a middle-out omission marker left by an earlier cap, so a second cap can
@@ -6126,7 +7006,8 @@ fn run_command_with_program(
     timeout: Duration,
 ) -> Result<Value, String> {
     let root = validate_sandbox_root(root)?;
-    let category = shell_category_in(&root, command_data_dir(run_home), command)?;
+    let context = runtime_exemption_context(&root, command_data_dir(run_home));
+    let category = shell_category_with(&context, command)?;
     check_cancel(cancel)?;
     prepare_run_home(&root, run_home)?;
     // HOME is an empty app-owned directory and git ignores system and global configuration, so a
@@ -6356,6 +7237,30 @@ fn sandbox_args_with_harness(
     harness: Option<&HarnessPlan>,
     shell: &crate::runtime_env::ShellInvocation,
 ) -> Vec<String> {
+    let tools_roots = sandbox::existing_ada_tools_roots_for_home(home);
+    sandbox_args_with_harness_and_tools_roots(
+        root,
+        readonly_source,
+        home,
+        command,
+        network,
+        harness,
+        shell,
+        &tools_roots,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sandbox_args_with_harness_and_tools_roots(
+    root: &Path,
+    readonly_source: Option<&Path>,
+    home: &Path,
+    command: &str,
+    network: bool,
+    harness: Option<&HarnessPlan>,
+    shell: &crate::runtime_env::ShellInvocation,
+    tools_roots: &[PathBuf],
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "--unshare-user",
         "--dev",
@@ -6371,6 +7276,10 @@ fn sandbox_args_with_harness(
     .map(String::from)
     .collect();
     push_runtime_binds(&mut args, network);
+    for root in tools_roots {
+        let path = root.display().to_string();
+        args.extend(["--ro-bind".into(), path.clone(), path]);
+    }
     if let Some(harness) = harness {
         for mount in &harness.mounts {
             let flag = match mount.mode {
@@ -6695,6 +7604,10 @@ fn script_args(
     .map(String::from)
     .collect();
     push_runtime_binds(&mut args, false);
+    for tools_root in sandbox::existing_ada_tools_roots_for_home(scratch) {
+        let path = tools_root.display().to_string();
+        args.extend(["--ro-bind".into(), path.clone(), path]);
+    }
     args.extend([
         "--ro-bind".into(),
         root.display().to_string(),

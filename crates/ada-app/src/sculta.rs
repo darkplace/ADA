@@ -599,6 +599,27 @@ fn status_json(
     out
 }
 
+/// Per-field game-assets detection derived from the native `sculta.status` payload produced by
+/// the OS-aware resolver and sandboxed handshake. No new resolver, download or unsandboxed run.
+pub fn game_asset_detection(status: &Value) -> crate::runtime_env::ScultaGameAsset {
+    let text = |key: &str| {
+        status
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    crate::runtime_env::ScultaGameAsset {
+        available: status
+            .get("available")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        binary_path: text("binaryPath"),
+        version: text("version"),
+    }
+}
+
 fn status_cache_key(configured: &str, data_dir: &Path) -> String {
     format!("{configured}\0{}", data_dir.display())
 }

@@ -5,12 +5,17 @@ import { Button, Collapsible, Input } from "nsh/base";
 import { GLYPH_SIZE, Glyph } from "../../glyph";
 import {
   commandCodeCredential,
+  credentialSendMessage,
+  credentialSourceText,
   isCommandCodeProvider,
+  isCustomProvider,
   isOpenCodeProvider,
+  localModelSelection,
   modelDraft,
   opencodeCliReady,
   providerAvailable,
   providerBusy,
+  providerCredentialRejected,
   providerId,
   saveDefault,
   saveProviderKey,
@@ -24,6 +29,7 @@ import { customSnapshotProviders, orderedProviders, settings, snapshot } from ".
 import { SettingSwitch } from "./controls";
 import { CommitField, SearchableSelect, Switch, modelOptions } from "../../ui/inputs";
 import { ActionButton, DISABLED, FOCUS, fmt, fullTip, IconButton, InfoHint, round } from "../../ui/kit";
+import { CredentialSourceBadge } from "../../ui/credential";
 import { ProviderLogo } from "../../ui/provider-glyphs";
 import { Badge, EmptyState, ErrorBanner, Fact, Row, SectionCard, TonePanel } from "../../ui/surfaces";
 import type { FreeHealthTarget, Provider } from "../../types";
@@ -55,13 +61,23 @@ export interface Custom {
   name: string;
   baseUrl: string;
   models?: string[];
-  efforts?: string[];
   contextTokens?: number;
 }
 
 export const customProviders = (): Custom[] => {
   const value = settings().customProviders;
-  return Array.isArray(value) ? (value as Custom[]) : [];
+  if (!Array.isArray(value)) return [];
+  const builtinIds = new Set(
+    snapshot().providers.filter((provider) => !isCustomProvider(provider)).map((provider) => provider.id),
+  );
+  const out: Custom[] = [];
+  for (const raw of value as (Custom & { efforts?: unknown })[]) {
+    if (typeof raw?.id !== "string" || raw.id === "" || builtinIds.has(raw.id)) continue;
+    const entry = { ...raw } as Custom & { efforts?: unknown };
+    delete entry.efforts;
+    out.push(entry);
+  }
+  return out;
 };
 export const record = (key: string): Record<string, unknown> => {
   const value = settings()[key];
@@ -71,10 +87,6 @@ const strings = (key: string): string[] => {
   const value = settings()[key];
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 };
-
-function parseEfforts(text: string): string[] {
-  return [...new Set(text.split(",").map((v) => v.trim()).filter((v) => v !== ""))];
-}
 
 /** The shell's refusal of a save, next to the card whose field it names. */
 function CardError(props: { fields: string[]; label: string }) {
@@ -168,10 +180,9 @@ export function YourProviders(props?: {
   const fUrl = signal("");
   const fKey = signal("");
   const fContext = signal("");
-  const fEfforts = signal("");
   const problems = signal<{ id: string | null; baseUrl: string | null }>({ id: null, baseUrl: null });
 
-  const show = (id: string | null, name: string, baseUrl: string, contextTokens?: number, efforts: string[] = []) => {
+  const show = (id: string | null, name: string, baseUrl: string, contextTokens?: number) => {
     problems.set({ id: null, baseUrl: null });
     editing.set(id);
     fId.set(id ?? "");
@@ -179,7 +190,6 @@ export function YourProviders(props?: {
     fUrl.set(baseUrl);
     fKey.set("");
     fContext.set(contextTokens === undefined ? "" : String(contextTokens));
-    fEfforts.set(efforts.join(", "));
     formAdvancedOpen.set(false);
     open.set(true);
   };
@@ -187,19 +197,28 @@ export function YourProviders(props?: {
 
   const submit = () => {
     const typed = fId().trim() || slugifyProviderId(fName());
+    const rawId = typed.replace(/^custom:/, "");
     const id = editing() ?? customId(typed);
     const url = fUrl().trim();
+    const builtinIds = new Set(
+      snapshot().providers.filter((provider) => !isCustomProvider(provider)).map((provider) => provider.id),
+    );
+    const builtinCollision = builtinIds.has(typed) || builtinIds.has(rawId) || builtinIds.has(id);
     const known = new Set([...customProviders().map((p) => p.id), ...snapshot().providers.map((p) => p.id)]);
     const idProblem =
       editing() !== null
-        ? null
+        ? builtinCollision
+          ? t("providers.builtinIdError")
+          : null
         : typed === ""
           ? t("main.error.taskNameEmpty")
-          : !ID_CHARS.test(typed.replace(/^custom:/, ""))
+          : !ID_CHARS.test(rawId)
             ? t("main.error.taskNameEmpty")
-            : known.has(id)
-              ? t("main.error.taskNameEmpty")
-              : null;
+            : builtinCollision
+              ? t("providers.builtinIdError")
+              : known.has(id)
+                ? t("main.error.taskNameEmpty")
+                : null;
     const urlProblem = url === "" ? t("providers.endpointMissing") : HTTP_URL.test(url) ? null : t("integrations.local.problem.endpoint");
     problems.set({ id: idProblem, baseUrl: urlProblem });
     if (idProblem !== null) formAdvancedOpen.set(true);
@@ -207,12 +226,17 @@ export function YourProviders(props?: {
     const name = fName().trim() === "" ? id : fName().trim();
     const existing = customProviders().find((p) => p.id === id);
     const parsedContext = WHOLE.test(fContext().trim()) && Number(fContext().trim()) >= 1 ? Number(fContext().trim()) : undefined;
-    const parsedEfforts = fEfforts().trim() === "" ? (existing?.efforts ?? []) : parseEfforts(fEfforts());
     const entry = (): Custom => {
-      if (existing === undefined) {
-        return { id, name, baseUrl: url, models: [], efforts: parsedEfforts, ...(parsedContext === undefined ? {} : { contextTokens: parsedContext }) };
-      }
-      return { ...existing, name, baseUrl: url, efforts: parsedEfforts, ...(parsedContext === undefined ? {} : { contextTokens: parsedContext }) };
+      const rest: Record<string, unknown> = existing === undefined ? { id, name, baseUrl: url, models: [] } : { ...existing };
+      delete rest.efforts;
+      return {
+        ...(rest as unknown as Custom),
+        id: existing?.id ?? id,
+        name,
+        baseUrl: url,
+        models: existing?.models ?? [],
+        ...(parsedContext === undefined ? {} : { contextTokens: parsedContext }),
+      };
     };
     saveSettings({
       customProviders:
@@ -241,7 +265,6 @@ export function YourProviders(props?: {
       name: entry.snap?.label || entry.stored?.name || id,
       baseUrl: entry.snap?.baseUrl || entry.stored?.baseUrl || "",
       models: entry.snap?.models ?? entry.stored?.models ?? [],
-      efforts: entry.snap?.efforts ?? entry.stored?.efforts ?? [],
       contextTokens: entry.snap?.contextTokens ?? entry.stored?.contextTokens,
       snap: entry.snap,
       inStored: entry.stored !== undefined,
@@ -268,15 +291,18 @@ export function YourProviders(props?: {
       {orderedRows().map((p) => {
         const active = snapshot().selectedProvider === p.id;
         const expanded = () => (props?.expandedId ? props.expandedId() === p.id : providerId() === p.id);
-        const keyTone = p.snap?.hasKey === true ? "success" : p.snap?.keyRequired ? "warning" : "neutral";
+        const rejected = (): boolean => p.snap !== undefined && providerCredentialRejected(p.snap);
+        const keyTone = rejected() ? "warning" : p.snap?.hasKey === true ? "success" : p.snap?.keyRequired ? "warning" : "neutral";
         const keyText =
           p.snap === undefined
             ? t("providers.keyNotRequired")
-            : p.snap.hasKey === true
-              ? t("providers.keySaved")
-              : p.snap.keyRequired
-                ? t("providers.keyMissing")
-                : t("providers.keyNotRequired");
+            : rejected()
+              ? t("credentials.state.rejected")
+              : p.snap.hasKey === true
+                ? t("providers.keySaved")
+                : p.snap.keyRequired
+                  ? t("providers.keyMissing")
+                  : t("providers.keyNotRequired");
         const canUseProvider = (): boolean => {
           const snapProvider = p.snap;
           if (snapProvider === undefined || !providerAvailable(snapProvider)) return false;
@@ -285,9 +311,11 @@ export function YourProviders(props?: {
           return [...(snapProvider.models ?? []), ...(providerModelsMap()[p.id] ?? [])].includes(chosen);
         };
         const useHint = (): string =>
-          p.snap === undefined || !providerAvailable(p.snap)
-            ? t("providers.saveUnavailableHint")
-            : t("providers.saveModelHint");
+          p.snap !== undefined && providerCredentialRejected(p.snap)
+            ? credentialSendMessage(p.snap) || t("providers.rejectedHint")
+            : p.snap === undefined || !providerAvailable(p.snap)
+              ? t("providers.saveUnavailableHint")
+              : t("providers.saveModelHint");
         return (
           <View class="border-t border-border" accessibilityLabel={`custom provider ${p.id}`}>
             <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-2 px-4 py-2.5">
@@ -295,7 +323,10 @@ export function YourProviders(props?: {
                 <ProviderLogo provider={p.id} size={GLYPH_SIZE.logo} tone="neutral" />
                 <Text class="line-clamp-1 min-w-0 text-sm font-medium text-foreground">{p.name}</Text>
                 {active ? <Badge tone="info" text={t("providers.inUse")} /> : null}
-                <Badge tone={keyTone} text={keyText} />
+                <Badge tone={keyTone} text={keyText} label={`key-badge ${p.id}`} />
+                {p.snap === undefined || (p.snap.credentialSource === undefined && p.snap.credentialState === undefined) ? null : (
+                  <CredentialSourceBadge provider={() => p.snap!} label={`credential-source ${p.id}`} />
+                )}
               </View>
               <View class="shrink-0 flex-row flex-wrap items-center gap-1.5">
                 {active ? null : (
@@ -328,7 +359,7 @@ export function YourProviders(props?: {
                 )}
                 <Button
                   accessibilityLabel={`Edit ${p.id}`}
-                  onPress={() => show(p.id, p.name, p.baseUrl, p.contextTokens, p.efforts ?? [])}
+                  onPress={() => show(p.id, p.name, p.baseUrl, p.contextTokens)}
                   class={btn}
                 >
                   <Text class="text-xs text-foreground">{p.snap !== undefined ? t("providers.edit") : t("providers.configure")}</Text>
@@ -373,14 +404,6 @@ export function YourProviders(props?: {
                   onChange={(v) => fId.set(v)}
                 />
                 <DraftField id="Provider context" label={t("providers.context")} value={fContext()} problem={null} onChange={(v) => fContext.set(v)} />
-                <DraftField
-                  id="Provider efforts"
-                  label={t("providers.efforts")}
-                  value={fEfforts()}
-                  help={t("providers.effortsHint")}
-                  problem={null}
-                  onChange={(v) => fEfforts.set(v)}
-                />
               </View>
             }
           >
@@ -606,6 +629,7 @@ function localEngineModels(providerId: string): string[] {
 export function LocalBoost() {
   const endpointDraft = signal<string | null>(null);
   const detectError = signal<string | null>(null);
+  const localPick = signal<string | null>(null);
   const endpoint = (): string => (endpointDraft() ?? settingStr("localEndpoint")).trim();
   effect(() => {
     untracked(() => {
@@ -616,8 +640,26 @@ export function LocalBoost() {
       }
     });
   });
+  let observedLocalSelection = (() => {
+    const snap = snapshot();
+    return snap.selectedProvider === "local" ? snap.selectedModel.trim() : "";
+  })();
+  effect(() => {
+    const snap = snapshot();
+    const selected = snap.selectedProvider === "local" ? snap.selectedModel.trim() : "";
+    untracked(() => {
+      if (selected !== observedLocalSelection) {
+        observedLocalSelection = selected;
+        localPick.set(null);
+      }
+    });
+  });
   const models = (): string[] => localEngineModels("local");
-  const currentModel = (): string => (typeof settings().localModel === "string" ? (settings().localModel as string) : "");
+  const currentModel = (): string => localPick() ?? localModelSelection();
+  const chooseModel = (model: string): void => {
+    localPick.set(model);
+    saveSettings({ localModel: model });
+  };
   const selected = (id: string): boolean => currentModel() === id;
   const busy = (): boolean => providerModelsBusy()["local"] === true;
   const errorText = (): string | null => detectError() ?? providerModelsError()["local"] ?? null;
@@ -670,7 +712,7 @@ export function LocalBoost() {
                 currentModel(),
               )}
               placeholder={t("integrations.local.modelPlaceholder")}
-              onChange={(model) => saveSettings({ localModel: model })}
+              onChange={(model) => chooseModel(model)}
             />
           </View>
           <IconButton
@@ -710,7 +752,7 @@ export function LocalBoost() {
                   label={selected(m) ? t("integrations.local.selected") : t("integrations.local.use")}
                   accessibilityLabel={`local-model-use-${idx}`}
                   disabled={selected(m)}
-                  onPress={() => saveSettings({ localModel: m })}
+                  onPress={() => chooseModel(m)}
                 />
               </View>
             ))}
@@ -754,14 +796,19 @@ export function LocalBoost() {
 
 export function ProviderAccounts() {
   const status = (p: Provider): string => {
+    const source = credentialSourceText(p.credentialSource);
+    const suffix = source === "" ? "" : ` · ${source}`;
+    if (providerCredentialRejected(p)) {
+      return `${t("credentials.state.rejected")}${suffix}`;
+    }
     if (isCommandCodeProvider(p.id)) {
-      return commandCodeCredential(p) ? t("common.ready") : t("commandcode.credentialMissing");
+      return `${commandCodeCredential(p) ? t("common.ready") : t("commandcode.credentialMissing")}${suffix}`;
     }
     const key = p.hasKey === true ? t("providers.keySaved") : p.keyRequired || isOpenCodeProvider(p.id) ? t("providers.keyMissing") : t("providers.keyNotRequired");
     if (isOpenCodeProvider(p.id)) {
-      return `${key} · ${opencodeCliReady(p) ? t("opencode.cliReady") : t("opencode.cliMissing")}`;
+      return `${key} · ${opencodeCliReady(p) ? t("opencode.cliReady") : t("opencode.cliMissing")}${suffix}`;
     }
-    return key;
+    return `${key}${suffix}`;
   };
   const keyring = () => snapshot().keyringStatus;
   return (

@@ -517,6 +517,8 @@ fn rounds_for(input: &StartInput, settings: &Value) -> u8 {
 }
 
 struct Job {
+    settings: Value,
+    keyring: Option<Arc<dyn Keyring>>,
     runs: Runs,
     database: PathBuf,
     active: Arc<Active>,
@@ -697,6 +699,8 @@ impl Runs {
         let job = Job {
             runs: self.clone(),
             database: env.database.to_path_buf(),
+            settings: env.settings.clone(),
+            keyring: env.keyring.clone(),
             active,
             runner,
             program,
@@ -889,6 +893,13 @@ fn run_agent(job: &Job, prompt: &str) -> Result<String, String> {
             .map(|result| result.text)
         }
         Runner::CommandCode => {
+            let credential = crate::providers::resolve_credential(
+                &job.settings,
+                job.keyring.as_deref(),
+                "commandcode",
+                &crate::providers::KeySources::live(),
+            )
+            .map(|credential| credential.value);
             let run = crate::specialist::commandcode::Run {
                 program: job.program.as_path(),
                 workdir,
@@ -897,7 +908,7 @@ fn run_agent(job: &Job, prompt: &str) -> Result<String, String> {
                 session: None,
                 prompt,
                 timeout,
-                credential: None,
+                credential: credential.as_deref(),
             };
             crate::specialist::commandcode::run_with(
                 &run,

@@ -27,6 +27,8 @@ pub struct Ctx {
     pub projects: Vec<Project>,
     /// Runtime model catalog snapshot the shell holds (metadata only; ids/free flags from providers).
     pub model_catalog: crate::models::ModelCatalog,
+    /// Shared credential facts for probe accepted/rejected recording and provider readiness.
+    pub credential_store: crate::providers::CredentialStore,
 }
 
 /// Every post this dispatcher answers.

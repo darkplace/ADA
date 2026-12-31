@@ -31,7 +31,7 @@ pub use refusal::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::providers::{KeySource, KeySources};
+use crate::providers::{CredentialSource, KeySources};
 
 pub const SEND: &str = "ada.chat.send";
 pub const CONTINUE: &str = "ada.chat.continue";
@@ -46,17 +46,30 @@ pub const APPROVAL_RESOLVE: &str = "ada.chat.approval.resolve";
 pub const PERMISSIONS_CLEAR: &str = "ada.task.permissions.clear";
 pub const QUESTION: &str = "ada.chat.question";
 pub const QUESTION_ANSWER: &str = "ada.chat.question.answer";
+/// A question answer was refused; the question stays pending and the turn does not end
+/// (non-fatal: carries `taskId`, `questionId`, `error` and `requestId`, never `outcome`/`turnId`).
+pub const QUESTION_REFUSED: &str = "ada.chat.question.refused";
 /// A patch was proposed or changed state; the payload is `{ "patch": PatchView }`.
 pub const PATCH: &str = "ada.chat.patch";
 /// The user's approve or reject for one waiting patch.
 pub const PATCH_DECIDE: &str = "ada.chat.patch.decide";
 /// The reply's id is decided when the turn starts; the views name the row they stream with it.
 pub const STARTED: &str = "ada.chat.started";
+/// Live usage of the running turn: emitted after every provider usage report and around live
+/// compaction (`compacting: true`/`false`). Turn-cumulative input/output/cache/cost, last-call
+/// `contextTokens`, `maxContextTokens`, `costKnown` and the send identities.
+pub const USAGE: &str = "ada.chat.usage";
+/// Model reasoning delta, kept apart from the visible answer text.
+pub const REASONING: &str = "ada.chat.reasoning";
+/// Current phase of an active turn (`requesting`, `streamingText`, `streamingReasoning`,
+/// `runningTool`, `awaitingApproval`, `retrying`, `finishing`).
+pub const ACTIVITY: &str = "ada.chat.activity";
 /// An assistant message with tool calls was persisted; the views clear the task's streaming draft
 /// so the next iteration starts fresh instead of concatenating onto the previous one.
 pub const STEP: &str = "ada.chat.step";
 
 const REPETITION_LOOP_CODE: &str = "chat.repetition_loop";
+const AUTH_REJECTED_CODE: &str = "authRejected";
 const REPEATED_FAILURE_RESULT: &str =
     r#"{"ok":false,"error":"The same tool call already failed twice; change the approach or arguments."}"#;
 
@@ -110,7 +123,6 @@ fn stream_interrupted(error: &ada_llm::chat::ChatError) -> bool {
 }
 
 pub(crate) const OPENCODE_CLI_INVALID_MESSAGE: &str = "The installed OpenCode CLI rejected this turn. Retry, or switch to another provider or model.";
-pub(crate) const OPENCODE_USER_INVALID_MESSAGE: &str = "The OpenCode Zen Console key is not valid. Set or refresh a valid Console API key in Settings > Providers, or switch to another provider or model. Paid OpenCode models require a Console key; free models only run inside the OpenCode CLI.";
 pub(crate) const OPENCODE_FREE_LIMIT_MESSAGE: &str = "OpenCode free models are only available inside the OpenCode app through the installed OpenCode CLI. Use that route, or choose a paid OpenCode Zen model with a valid Console key, or another provider or model.";
 pub(crate) const OPENCODE_CLI_NOT_READY_MESSAGE: &str = "OpenCode free models need the OpenCode CLI installed. Install or Repair the OpenCode CLI from ADA, or choose a paid OpenCode Zen model with a Console key or another provider or model.";
 pub(crate) const OPENCODE_CLI_AUTO_REQUIRED_MESSAGE: &str = "OpenCode free models run through the OpenCode CLI with the CLI's automatic approval. Switch this task to Auto mode or choose another provider or model.";
@@ -127,22 +139,72 @@ pub(crate) fn is_opencode_free_limit_body(body: &str) -> bool {
         || lower.contains("free-tier chat models are only available")
 }
 
-/// Actionable text for the OpenCode Zen failures the person can act on, or `None` to keep the
-/// provider's normal `Provider HTTP …` error. Free-tier/entitlement markers map to the honest free
-/// limit text even on 400/403/429; a 401/403 credential rejection maps to the Console key text.
+/// Auth-shaped provider body markers (case-insensitive), independent of the provider.
+pub(crate) fn is_auth_rejection_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "authentication_error",
+        "unauthorized",
+        "invalid 'authorization' header or token",
+        "invalid api key",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+/// Whether a body is our own actionable auth-rejection text produced by `map_provider_error` (so
+/// non-401 statuses with auth-shaped bodies are recognized after mapping too).
+pub(crate) fn is_auth_rejection_text(body: &str) -> bool {
+    if is_opencode_free_limit_body(body) || body == OPENCODE_FREE_LIMIT_MESSAGE {
+        return false;
+    }
+    if is_auth_rejection_body(body) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("was rejected (http")
+        || lower.contains("is not valid (http")
+        || lower.contains("has no configured credential (http")
+        || lower.contains("credential was rejected")
+        || lower.contains("console key is not valid")
+        || lower.contains("rejected the saved key")
+}
+
+/// Classifies an auth rejection carried by a transport error, returning its HTTP status.
+pub(crate) fn auth_rejection_status(error: &ada_llm::chat::ChatError) -> Option<u16> {
+    match error {
+        ada_llm::chat::ChatError::Http { status, body } => {
+            if is_opencode_free_limit_body(body) || body == OPENCODE_FREE_LIMIT_MESSAGE {
+                return None;
+            }
+            (*status == 401
+                || *status == 403
+                || is_auth_rejection_body(body)
+                || is_auth_rejection_text(body))
+            .then_some(*status)
+        }
+        _ => None,
+    }
+}
+
+/// Actionable text for auth rejections (every provider) or OpenCode free-limit failures, or `None`
+/// to keep the provider's normal `Provider HTTP …` error. Free-tier/entitlement markers stay first;
+/// a 401/403 or auth-shaped body maps to source-specific non-secret text with no raw body.
 pub(crate) fn chat_error_text(
     provider: &str,
     status: u16,
     body: &str,
+    source: CredentialSource,
 ) -> Option<String> {
-    if provider != "opencode" {
-        return None;
-    }
     if is_opencode_free_limit_body(body) {
         return Some(OPENCODE_FREE_LIMIT_MESSAGE.to_owned());
     }
-    if status == 401 || status == 403 {
-        return Some(OPENCODE_USER_INVALID_MESSAGE.to_owned());
+    if status == 401 || status == 403 || is_auth_rejection_body(body) {
+        return Some(crate::providers::auth_rejection_message(
+            provider,
+            source,
+            Some(status),
+        ));
     }
     None
 }
@@ -150,11 +212,12 @@ pub(crate) fn chat_error_text(
 fn map_provider_error(
     error: ada_llm::chat::ChatError,
     provider: &str,
+    source: CredentialSource,
 ) -> ada_llm::chat::ChatError {
     let ada_llm::chat::ChatError::Http { status, body } = &error else {
         return error;
     };
-    match chat_error_text(provider, *status, body) {
+    match chat_error_text(provider, *status, body, source) {
         Some(text) => ada_llm::chat::ChatError::Http {
             status: *status,
             body: text,
@@ -163,13 +226,13 @@ fn map_provider_error(
     }
 }
 
-/// Sends one chat completion through the provider transport exactly once. OpenCode has no
-/// anonymous retry and never drops a user-configured key: a rejected credential is mapped to the
-/// actionable honest text and the key stays configured for the person to fix or refresh.
+/// Sends one chat completion through the provider transport exactly once. No provider retries
+/// anonymously and no user-configured key is dropped: a rejected credential is mapped to
+/// source-specific actionable text and the key stays configured for the person to fix or clear.
 pub(crate) fn send_with_cli_retry<T>(
     request: ChatRequest,
     provider: &str,
-    _key_source: Option<KeySource>,
+    key_source: Option<CredentialSource>,
     cancel: Arc<AtomicBool>,
     on_event: &mut dyn FnMut(ChatEvent),
     transport: &mut T,
@@ -181,7 +244,8 @@ where
         &mut dyn FnMut(ChatEvent),
     ) -> Result<(), ada_llm::chat::ChatError>,
 {
-    transport(request, cancel, on_event).map_err(|error| map_provider_error(error, provider))
+    transport(request, cancel, on_event)
+        .map_err(|error| map_provider_error(error, provider, key_source.unwrap_or(CredentialSource::None)))
 }
 
 struct RepetitionGuard {
@@ -357,9 +421,12 @@ fn context_window_message(error: &ada_llm::chat::ChatError) -> Option<String> {
 const COMPACTED_KIND: &str = "chat.compacted";
 const COMPACTION_THRESHOLD_PERCENT: u64 = 85;
 const RECENT_TAIL_TOKENS: u64 = 30_000;
+const COMPACTION_CONTEXT_SHARE_PERCENT: u64 = 15;
+const SUMMARY_CONTEXT_SHARE_PERCENT: u64 = 3;
 const MIN_RECENT_MESSAGES: usize = 3;
 const MIN_OLD_MESSAGES: usize = 5;
 const SUMMARY_MAX_CHARS: usize = 12_000;
+const SUMMARY_MIN_CHARS: usize = 400;
 const TRIMMED_TOOL_RESULT: &str = r#"{"ok":false,"truncated":true,"error":"Older tool output trimmed during context compaction."}"#;
 
 const COMPACTION_SYSTEM_PROMPT: &str = "You compact an ongoing software-engineering conversation into a handoff brief for the next model call. Preserve only facts present in the transcript; do not invent or repeat secrets. Preserve verbatim the detected runtime environment facts given to you (OS, shell, sandbox, workspace, evidence path); never replace them with assumed POSIX paths or tools. Return plain Markdown with exactly these sections: ## Objective, ## Verified facts, ## Decisions, ## Files touched, ## Errors, ## Pending, ## Resume point. The brief must cover: objective, verified facts, decisions, files touched, errors, pending items and exact resume point. In the last section name the exact current state, the detected environment facts and the next step.";
@@ -380,6 +447,16 @@ fn latest_compaction(store: &Store, task_id: &TaskId) -> Result<Option<Compactio
     let events = store.events().list_for_task(task_id)?;
     for event in events.iter().rev() {
         if event.kind != COMPACTED_KIND {
+            continue;
+        }
+        // A fail-open deterministic trim is recorded for audit/UI but carries no model summary,
+        // so it is never reused as the next turn's handoff summary.
+        if event
+            .payload
+            .get("summaryFailed")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
             continue;
         }
         let Some(summary) = event
@@ -462,13 +539,95 @@ fn truncate_chars(text: &str, max: usize) -> String {
     out
 }
 
+/// The compaction budgets: the recent tail and the new summary together stay within 15% of the
+/// model context when the window is known (30k tail and the 12k-char summary when unknown), with
+/// the summary capped at 3% of the window (at least 100 tokens, bounded by `SUMMARY_MAX_CHARS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactionBudget {
+    tail_tokens: u64,
+    summary_max_chars: usize,
+}
+
+fn compaction_budget(max_context: Option<u64>) -> CompactionBudget {
+    match max_context.filter(|max| *max > 0) {
+        Some(max) => {
+            let cap_tokens = max
+                .saturating_mul(COMPACTION_CONTEXT_SHARE_PERCENT)
+                .saturating_div(100);
+            let summary_tokens = max
+                .saturating_mul(SUMMARY_CONTEXT_SHARE_PERCENT)
+                .saturating_div(100)
+                .max(estimate_text_tokens(SUMMARY_MIN_CHARS));
+            let summary_max_chars = usize::try_from(summary_tokens.saturating_mul(4))
+                .unwrap_or(usize::MAX)
+                .min(SUMMARY_MAX_CHARS)
+                .max(SUMMARY_MIN_CHARS);
+            let tail_tokens = cap_tokens
+                .saturating_sub(summary_tokens)
+                .min(RECENT_TAIL_TOKENS);
+            CompactionBudget {
+                tail_tokens,
+                summary_max_chars,
+            }
+        }
+        None => CompactionBudget {
+            tail_tokens: RECENT_TAIL_TOKENS,
+            summary_max_chars: SUMMARY_MAX_CHARS,
+        },
+    }
+}
+
+/// Whether a cut at `cut` would separate a tool result from its tool call: calls on the old side
+/// whose results start the tail, or calls in the tail whose results ended the old side.
+fn splits_tool_pair(provider: &[Option<ChatMessage>], cut: usize) -> bool {
+    let mut old_calls = std::collections::HashSet::new();
+    let mut old_results = std::collections::HashSet::new();
+    for message in &provider[..cut] {
+        if let Some(message) = message {
+            for call in &message.tool_calls {
+                old_calls.insert(call.id.as_str());
+            }
+            if let Some(id) = &message.tool_call_id {
+                old_results.insert(id.as_str());
+            }
+        }
+    }
+    if old_calls.is_empty() && old_results.is_empty() {
+        return false;
+    }
+    for message in &provider[cut..] {
+        if let Some(message) = message {
+            if message
+                .tool_call_id
+                .as_deref()
+                .is_some_and(|id| old_calls.contains(id))
+            {
+                return true;
+            }
+            if message
+                .tool_calls
+                .iter()
+                .any(|call| old_results.contains(call.id.as_str()))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Picks the first message of the recent tail: at least five old messages stay behind, the last
-/// three messages stay in the tail, the cut is a user turn boundary and complete tool pairs stay
-/// together on the old side of the cut.
-fn choose_compaction_cut(messages: &[&Message]) -> Option<usize> {
+/// three messages stay in the tail, the tail starts at any user, assistant or tool boundary, the
+/// tail fits `tail_budget` when possible, and complete tool pairs stay together on the old side
+/// of the cut. A long single-user tool-heavy turn can therefore compact between tool pairs.
+fn choose_compaction_cut(messages: &[&Message], tail_budget: u64) -> Option<usize> {
     if messages.len() < MIN_OLD_MESSAGES + MIN_RECENT_MESSAGES {
         return None;
     }
+    let provider: Vec<Option<ChatMessage>> = messages
+        .iter()
+        .map(|message| provider_message(message).ok())
+        .collect();
     let mut best_under_budget = None;
     let mut best_any = None;
     for index in (0..messages.len()).rev() {
@@ -478,7 +637,10 @@ fn choose_compaction_cut(messages: &[&Message]) -> Option<usize> {
         if messages.len() - index < MIN_RECENT_MESSAGES {
             continue;
         }
-        if index != 0 && messages[index].role != MessageRole::User {
+        if messages[index].role == MessageRole::System {
+            continue;
+        }
+        if splits_tool_pair(&provider, index) {
             continue;
         }
         let tail_tokens = messages[index..]
@@ -488,7 +650,7 @@ fn choose_compaction_cut(messages: &[&Message]) -> Option<usize> {
         if best_any.is_none() {
             best_any = Some(index);
         }
-        if tail_tokens <= RECENT_TAIL_TOKENS {
+        if tail_tokens <= tail_budget {
             best_under_budget = Some(index);
             break;
         }
@@ -648,7 +810,8 @@ fn compact_context(
                 .is_none_or(|c| message.ordinal >= c.kept_from_ordinal)
         })
         .collect();
-    let Some(cut) = choose_compaction_cut(&visible) else {
+    let budget = compaction_budget(max_context);
+    let Some(cut) = choose_compaction_cut(&visible, budget.tail_tokens) else {
         return Ok(CompactOutcome::default());
     };
     let old = &visible[..cut];
@@ -710,7 +873,7 @@ fn compact_context(
             }
         }
         if succeeded {
-            let summary = truncate_chars(summary.trim(), SUMMARY_MAX_CHARS);
+            let summary = truncate_chars(summary.trim(), budget.summary_max_chars);
             let summary_tokens = estimate_text_tokens(summary.chars().count());
             let saved_tokens = old_tokens
                 .saturating_add(previous_tokens)
@@ -756,8 +919,24 @@ fn compact_context(
         )?;
         let after = estimate_request_tokens(&candidate);
         request.messages = candidate;
+        let changed = after < before;
+        if changed {
+            store.events().append(&EventDraft {
+                task_id: task_id.clone(),
+                at: now(),
+                kind: COMPACTED_KIND.into(),
+                summary: "Context compacted without summary".into(),
+                payload: json!({
+                    "summary": "Older tool output trimmed during context compaction.",
+                    "keptFromOrdinal": kept_ordinal,
+                    "savedTokens": before.saturating_sub(after),
+                    "reason": reason,
+                    "summaryFailed": true,
+                }),
+            })?;
+        }
         return Ok(CompactOutcome {
-            changed: after < before,
+            changed,
             summary_failed,
         });
     }
@@ -765,7 +944,7 @@ fn compact_context(
     if let Some(memory) = working_memory::load(store, task_id)?
         && let Some(block) = working_memory::prompt_block_with_environment(&memory, Some(env))
     {
-        let summary = truncate_chars(&block, SUMMARY_MAX_CHARS);
+        let summary = truncate_chars(&block, budget.summary_max_chars);
         let summary_tokens = estimate_text_tokens(summary.chars().count());
         let saved_tokens = old_tokens
             .saturating_add(previous_tokens)
@@ -834,6 +1013,24 @@ pub enum TurnEvent {
     /// An assistant message with tool calls was persisted and the turn goes on to run them; a
     /// view clears its live draft for the task so the next iteration does not concatenate.
     AssistantStep { task_id: TaskId },
+    /// Live turn usage: after each model call's usage report and when a compaction starts or
+    /// ends. Cumulative counters cover this turn only; `context_tokens` is the last call.
+    Usage {
+        context_tokens: Option<u64>,
+        max_context_tokens: Option<u64>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cache_tokens: u64,
+        cost_usd: f64,
+        cost_known: bool,
+        compacting: bool,
+    },
+    /// A phase change of the active turn.
+    Activity {
+        phase: &'static str,
+        tool: Option<String>,
+        tool_call_id: Option<String>,
+    },
 }
 
 /// A message the user sent while a turn was already running. `followUpBehavior` decides when it is
@@ -844,6 +1041,8 @@ pub(crate) struct FollowUp {
     pub text: String,
     pub display: Option<String>,
     pub attachments: Vec<String>,
+    /// Send identity echoed when this queued follow-up opens its own turn.
+    pub request_id: Option<String>,
 }
 
 /// The pending follow-ups of one running turn, written by the post handler and read by the turn.
@@ -873,6 +1072,28 @@ impl FollowUps {
     }
 }
 
+/// Removes the failed turn from the active registry and drains its queued follow-ups without
+/// starting them, returning their send identities in FIFO order. The removal and drain happen
+/// under the registry lock, the same lock a post takes to queue a follow-up: a follow-up accepted
+/// while the turn was active is already queued and reported as abandoned, while one accepted after
+/// removal sees no active turn and starts its own turn.
+fn abandon_turn(
+    registry: &std::sync::Mutex<std::collections::HashMap<TaskId, ActiveTurn>>,
+    task_id: &TaskId,
+    follow_ups: &FollowUps,
+) -> Vec<String> {
+    if let Ok(mut active) = registry.lock() {
+        active.remove(task_id);
+        follow_ups
+            .drain()
+            .into_iter()
+            .map(|follow_up| follow_up.request_id.unwrap_or_else(new_request_id))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 pub struct TurnControl<'a> {
     pub cancel: Arc<AtomicBool>,
     pub approvals: Option<&'a ApprovalBroker>,
@@ -880,6 +1101,9 @@ pub struct TurnControl<'a> {
     pub refusals: Option<&'a RefusalBroker>,
     /// Messages sent while this turn runs; `None` in the direct callers and the tests.
     pub(crate) follow_ups: Option<&'a FollowUps>,
+    /// Id the views know this turn by; decided by the worker, generated when a direct caller
+    /// runs a turn without one.
+    pub(crate) turn_id: Option<String>,
     /// The plugin supervisor: with one the turn offers `plugin__<id>__<tool>` and runs the calls
     /// (phase P4). `None` in the direct callers and the tests, which then see only native tools.
     pub plugins: Option<&'a crate::plugins::runtime::Supervisor>,
@@ -903,18 +1127,26 @@ pub struct SendPost {
     pub display: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
+    /// Stable identity the views give this send; echoed in `ada.chat.started`, `ada.chat.done`
+    /// and `ada.chat.error`. Generated when absent.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CancelPost {
     pub task_id: TaskId,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContinuePost {
     pub task_id: TaskId,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// `ada.chat.patch.decide`: the user's approve or reject for one waiting patch (legacy
@@ -925,6 +1157,8 @@ pub struct PatchDecisionPost {
     pub task_id: TaskId,
     pub patch_id: PatchId,
     pub decision: PatchDecision,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -1009,68 +1243,122 @@ fn decide_patch(
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum ChatError {
-    #[error("Invalid attachment: {0}")]
     Attachment(String),
     /// The visible text the views sent: the legacy zod schema caps it at 1..=2000 characters.
-    #[error("The visible text must be 1 to 2000 characters")]
     DisplayText,
-    #[error("Enter a non-blank message")]
     BlankText,
-    #[error("Task does not exist")]
     TaskNotFound,
-    #[error("Project does not exist")]
     ProjectNotFound,
-    #[error("A chat turn is already running for this task")]
     AlreadyRunning,
-    #[error("Unknown chat provider")]
     UnknownProvider,
-    #[error("The selected provider has no configured chat endpoint")]
     MissingEndpoint,
-    #[error("Select a chat model for this task or project")]
     MissingModel,
-    #[error("Sign in to the selected provider's CLI or add an API key for it in Settings")]
     MissingKey,
-    #[error("Could not read the provider key from the keyring")]
+    /// The selected provider's credential was rejected (HTTP 401/403 or auth-shaped body), or a
+    /// known-rejected unchanged credential was refused before the turn. The message names the
+    /// non-secret source and fix; it never carries the raw provider body or the secret.
+    AuthRejected {
+        provider: String,
+        source: CredentialSource,
+        status: Option<u16>,
+    },
     Keyring,
-    #[error("Could not read or persist the chat in the database")]
-    Store(#[from] StoreError),
-    #[error("Conversation ordinal limit reached")]
+    Store(StoreError),
     OrdinalLimit,
-    #[error("The provider returned no assistant text")]
     EmptyResponse,
     // Visible-text exception for chat-loop-guard: the legacy has no loop message.
-    #[error("The response was stopped because the model kept repeating itself.")]
     RepetitionLoop,
-    #[error(transparent)]
-    Provider(#[from] ada_llm::chat::ChatError),
+    Provider(ada_llm::chat::ChatError),
     /// A plain completion consumer (small model, recap, goal audit, spec/plan) fell on an OpenCode
     /// free model: those only run in the chat turn through the official CLI.
-    #[error(
-        "OpenCode free models only run in the chat turn through the OpenCode CLI; background summaries, audits and Spec/plan generation cannot use them. Choose another provider or model."
-    )]
     OpenCodeCliOnly,
     /// An honest refusal/error from the official CLI route (session, limits, execution).
-    #[error("{0}")]
     Cli(String),
-    #[error("Could not start the chat worker")]
     Worker,
-    #[error("Maximum {limit} model/tool iterations exceeded for provider {provider}")]
     IterationLimit { limit: u32, provider: String },
     /// The monthly, provider or task cap in Settings refuses the turn (legacy `budget.ts`).
-    #[error("{0}")]
     Budget(crate::usage::BudgetBlock),
-    #[error("Tool runtime: {0}")]
     Tools(&'static str),
-    #[error("Invalid chat post payload")]
     InvalidPost,
+}
+
+impl std::fmt::Display for ChatError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Attachment(message) => write!(f, "Invalid attachment: {message}"),
+            Self::DisplayText => f.write_str("The visible text must be 1 to 2000 characters"),
+            Self::BlankText => f.write_str("Enter a non-blank message"),
+            Self::TaskNotFound => f.write_str("Task does not exist"),
+            Self::ProjectNotFound => f.write_str("Project does not exist"),
+            Self::AlreadyRunning => f.write_str("A chat turn is already running for this task"),
+            Self::UnknownProvider => f.write_str("Unknown chat provider"),
+            Self::MissingEndpoint => {
+                f.write_str("The selected provider has no configured chat endpoint")
+            }
+            Self::MissingModel => f.write_str("Select a chat model for this task or project"),
+            Self::MissingKey => f.write_str(
+                "Sign in to the selected provider's CLI or add an API key for it in Settings",
+            ),
+            Self::AuthRejected {
+                provider,
+                source,
+                status,
+            } => f.write_str(&crate::providers::auth_rejection_message(
+                provider, *source, *status,
+            )),
+            Self::Keyring => f.write_str("Could not read the provider key from the keyring"),
+            Self::Store(_) => f.write_str("Could not read or persist the chat in the database"),
+            Self::OrdinalLimit => f.write_str("Conversation ordinal limit reached"),
+            Self::EmptyResponse => f.write_str("The provider returned no assistant text"),
+            Self::RepetitionLoop => {
+                f.write_str("The response was stopped because the model kept repeating itself.")
+            }
+            Self::Provider(error) => write!(f, "{error}"),
+            Self::OpenCodeCliOnly => f.write_str(
+                "OpenCode free models only run in the chat turn through the OpenCode CLI; background summaries, audits and Spec/plan generation cannot use them. Choose another provider or model.",
+            ),
+            Self::Cli(message) => f.write_str(message),
+            Self::Worker => f.write_str("Could not start the chat worker"),
+            Self::IterationLimit { limit, provider } => write!(
+                f,
+                "Maximum {limit} model/tool iterations exceeded for provider {provider}"
+            ),
+            Self::Budget(block) => write!(f, "{block}"),
+            Self::Tools(message) => write!(f, "Tool runtime: {message}"),
+            Self::InvalidPost => f.write_str("Invalid chat post payload"),
+        }
+    }
+}
+
+impl std::error::Error for ChatError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Provider(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<StoreError> for ChatError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<ada_llm::chat::ChatError> for ChatError {
+    fn from(error: ada_llm::chat::ChatError) -> Self {
+        Self::Provider(error)
+    }
 }
 
 impl ChatError {
     fn code(&self) -> Option<&'static str> {
         match self {
             Self::RepetitionLoop => Some(REPETITION_LOOP_CODE),
+            Self::AuthRejected { .. } => Some(AUTH_REJECTED_CODE),
             _ => None,
         }
     }
@@ -1084,6 +1372,38 @@ pub struct TurnOutcome {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    pub cost_known: bool,
+}
+
+/// Whether this turn's displayed cost is fully known: the model is explicitly free in catalog
+/// metadata, or at least one model call completed with a finite provider-reported cost and no
+/// completed call left the price unknown.
+fn turn_cost_known(model_free: bool, cost_calls: u64, unknown_cost_call: bool) -> bool {
+    model_free || (cost_calls > 0 && !unknown_cost_call)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_turn_usage(
+    control: &mut TurnControl<'_>,
+    context_tokens: Option<u64>,
+    max_context_tokens: Option<u64>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_tokens: u64,
+    cost_usd: f64,
+    cost_known: bool,
+    compacting: bool,
+) {
+    (control.on_event)(TurnEvent::Usage {
+        context_tokens,
+        max_context_tokens,
+        input_tokens,
+        output_tokens,
+        cache_tokens,
+        cost_usd,
+        cost_known,
+        compacting,
+    });
 }
 
 /// Resolves credentials before writing anything. The task provider and nonblank model override
@@ -1112,6 +1432,7 @@ pub fn send_turn(
             questions: None,
             refusals: None,
             follow_ups: None,
+            turn_id: None,
             plugins: None,
             key_sources: None,
             cli_route: None,
@@ -1315,9 +1636,14 @@ fn default_prompt_target(
     project: &ada_domain::Project,
     settings: &Value,
 ) -> Option<SpecialistPromptTarget> {
+    let pair = crate::pair::effective_project_pair(
+        project.provider.as_str(),
+        &project.model,
+        &crate::models::ModelCatalog::default(),
+    );
     let project_json = json!({
-        "provider": project.provider.as_str(),
-        "model": project.model,
+        "provider": pair.provider,
+        "model": pair.model,
     });
     let target = crate::tools::default_specialist_target(&project_json, settings)?;
     Some(SpecialistPromptTarget {
@@ -1421,28 +1747,41 @@ fn specialist_prompt_targets(
     Vec::new()
 }
 
-/// The specialist instructions appended to the stable operator prompt when the project (or
-/// settings) configures a specialist and its CLI runtime is available. No volatile data (clock,
+/// The specialist instructions appended to the stable operator prompt on every native turn where
+/// `delegate` is advertised, even when no configured target is runnable. No volatile data (clock,
 /// working memory or delegation index), so the prompt prefix stays byte-identical during a task.
 fn specialist_prompt_block(
     project: &ada_domain::Project,
     settings: &Value,
     env: &crate::prompt_env::PromptEnvironment,
     available: impl Fn(&str) -> bool,
-) -> Option<String> {
-    let targets: Vec<_> = specialist_prompt_targets(project, settings)
-        .into_iter()
+) -> String {
+    let configured = specialist_prompt_targets(project, settings);
+    let targets: Vec<_> = configured
+        .iter()
         .filter(|target| target.api || available(&target.runtime))
+        .cloned()
         .collect();
-    if targets.is_empty() {
-        return None;
-    }
     let suffix = |target: &SpecialistPromptTarget| {
         target
             .effort
             .as_deref()
             .map(|effort| format!(" (effort: {effort})"))
             .unwrap_or_default()
+    };
+    let listed = |items: &[SpecialistPromptTarget]| {
+        items
+            .iter()
+            .map(|target| {
+                format!(
+                    "`{}`/`{}`{}",
+                    target.runtime,
+                    target.model,
+                    suffix(target)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let description = if let [single] = targets.as_slice() {
         if single.api {
@@ -1460,22 +1799,18 @@ fn specialist_prompt_block(
                 suffix(single)
             )
         }
-    } else {
-        let listed = targets
-            .iter()
-            .map(|target| {
-                format!(
-                    "`{}`/`{}`{}",
-                    target.runtime,
-                    target.model,
-                    suffix(target)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+    } else if !targets.is_empty() {
         format!(
-            "The configured specialist chain is {listed}; `delegate` selects a target from the chain"
+            "The configured specialist chain is {}; `delegate` selects a target from the chain",
+            listed(&targets)
         )
+    } else if !configured.is_empty() {
+        format!(
+            "The configured specialist target {} is not available on this host; calling `delegate` cannot run here and returns the real error",
+            listed(&configured)
+        )
+    } else {
+        "No specialist target is configured; calling `delegate` cannot run here and returns the real error".into()
     };
     let environment = format!(
         "Orchestrator environment: OS {}; shell {}; sandbox {}; working directory {}; evidence path {}.",
@@ -1485,12 +1820,22 @@ fn specialist_prompt_block(
         env.workspace.display(),
         env.evidence_path().display()
     );
-    Some(format!(
+    format!(
         "Specialist: {description}. {environment} The specialist performs deep analysis in its own workspace with its own tools and, when the live runtime exposes it, REA; you plan the work, write the code and answer the user.\n\n\
-Delegate with the `delegate` tool for steps that need deep analysis: reverse engineering, binary, asset, mesh or protocol formats, packed or embedded data, and large source or evidence investigations. Do not delegate conversation, planning, trivial changes or questions only the user can answer. Decide the next step yourself and delegate without asking the user.\n\n\
+Delegate with the `delegate` tool for steps that need deep analysis: reverse engineering, binary, asset, mesh or protocol formats, packed or embedded data, and large source or evidence investigations. Use `delegate` instead of grinding a binary, format or protocol with dozens of `run_command` shell probes; this rule applies in normal and goal mode alike. Do not delegate conversation, planning, trivial changes or product decisions: product decisions only the user can settle use `ask_user`. Do not invent a specialist.\n\n\
 Call `delegate` with the `context` package: an English technical brief, objective, files, excerpts, questions, constraints and reportFormat. Use `context.mode: read` by default, and `modify` only when changes are requested. The specialist sees only that technical package: never include the user's identity, their request or why the work is done.\n\n\
-Read the specialist's report, contract and evidence before acting, and cross-check them against the ledger when applicable. Use `project_analyses` and `read_analysis` before re-delegating a question that is already answered. If the specialist is unavailable or `delegate` fails, state the real error; never invent a report or result."
-    ))
+Read the specialist's report, contract and evidence before acting, and cross-check them against the ledger when applicable. Use `project_analyses` and `read_analysis` before re-delegating a question that is already answered. If the specialist is unavailable or `delegate` fails, state the real error to the user; never invent a report or result and do not hide the failure by continuing deep analysis with shell probing."
+    )
+}
+
+/// The stable "Questions to the user" block of the native prompt (normal and goal turns).
+fn questions_prompt_block() -> String {
+    "Questions to the user: call `ask_user` when the next step needs a decision only the user can settle and neither the request, the files nor the specialist can settle it (for example which APK or target to port, or which scope to deliver); do not ask for verifiable facts, files, commands or the specialist's analysis. When several independent decisions are open, ask them together in one `ask_user` call with the `questions` array (1–5 question objects, recommended option first) so the user sees one 1/N card instead of sequential cards; the result returns `{\"answers\":[{\"questionId\",\"answer\",\"origin\"}]}` in the order asked. For `kind: \"choice\"`, give 2–5 concrete options in the given order with the recommended option first, set `default` to one of those options, and give a short `reason`. Every `choice` card always offers a free-text field so the user can write a different path; accept that answer instead of forcing the options. A turn allows at most 5 questions; further ones take their default with origin `cap`, an unanswered one takes its default with origin `timeout` (or `stopped` when the task is cancelled). A default settled with origin `timeout`, `cap` or `stopped` is never the user's choice: say so honestly. In goal mode an open question pauses auto-continuation until the user answers or it settles; ask before guessing on a decision only the user can make.".into()
+}
+
+/// The stable Jev advice block, appended only on the native route when Jev is enabled.
+fn jev_prompt_block() -> String {
+    "Jev advice: consult Jev with `jev_route` at a fork in approach, scope or order (a question, short context and 2–8 unique options) and with `jev_review` over a diff or checklist before claiming completion (a question, changes and 1–20 checklist items). Jev returns structured probabilities and a recommendation or verdict through the configured provider and model; it is advice only and never edits files, approves a tool call or patch, proves correctness or replaces the gate, tests or the user's decision. Use it for genuine forks and reviews, not for verifiable facts or trivial choices. If Jev is unavailable or fails, report the real error and continue; never invent advice.".into()
 }
 
 /// The stable operator base: workspace and safety rules, tool limits, and the evidence method,
@@ -1528,7 +1873,7 @@ fn base_prompt(
 Method: observe facts first and cite concrete evidence for factual claims (file:line, command output, tool result). Derive only what the evidence supports, and label each statement as observed, inferred or unknown. Absence of evidence is not evidence of absence: say where you looked and what remains unverified. Static reading does not prove runtime behavior. Predict the expected result before a check and compare it with what actually happens; do not repeat a failed or already answered tool call unchanged.\n\n\
 Tooling budget: prefer `read_file`, `search_text`, `glob` and `apply_patch` to read or edit files instead of `run_command`. {tooling_budget}\n\n\
 Working memory: keep a brief, a plan and a handoff with the objective, constraints, decisions, verified findings, pending items and open unknowns. Reuse them across turns instead of re-reading everything, and update them when facts change.\n\n\
-Plan sections: when the task has an objective or a Spec, keep a sectioned plan with `write_todos` or `working_plan_update`, aligned with the objective's parts and acceptance criteria; update it as work advances and mark a step `completed` only with evidence.\n\n\
+Plan sections: when the task has an objective or a Spec, keep a sectioned plan with `write_todos` or `working_plan_update`, aligned with the objective's parts and acceptance criteria; update it as work advances and mark a step `completed` only with evidence. Section titles are short plain topic names and must not start with phase or stage ordinals such as `Fase 0:`, `Phase 1` or `Etapa 2`.\n\n\
 Acceptance: before implementing, derive observable acceptance criteria from the request and the available evidence; check each criterion before closing. If a criterion cannot be verified, declare it explicitly as unverified or unknown instead of claiming success.",
         root = root.display()
     );
@@ -1537,6 +1882,10 @@ Acceptance: before implementing, derive observable acceptance criteria from the 
     if let Some(zword) = crate::prompt_env::zword_recipe_block(env) {
         prompt.push_str("\n\n");
         prompt.push_str(&zword);
+    }
+    if let Some(assets) = crate::prompt_env::game_asset_block(env) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&assets);
     }
     prompt
 }
@@ -1589,6 +1938,10 @@ fn run_turn(
         &mut dyn FnMut(ChatEvent),
     ) -> Result<(), ada_llm::chat::ChatError>,
 ) -> Result<TurnOutcome, ChatError> {
+    let turn_id = control
+        .turn_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel = control.cancel.clone();
     if cancel.load(Ordering::Acquire) {
         return Err(ada_llm::chat::ChatError::Cancelled.into());
@@ -1626,63 +1979,90 @@ fn run_turn(
         }
         _ => None,
     };
-    let provider = task.provider.as_ref().unwrap_or(&project.provider);
+    let model_catalog = crate::models::ModelCatalog::for_store(store);
+    let pair = crate::pair::effective_task_pair(&task, Some(&project), &model_catalog);
     // The endpoint is the settings': `baseUrls[id]`, the global `baseUrl` for the selected
     // provider, or the preset's, and a user-defined provider is a provider too
     // (legacy `baseUrlFor`/`registerCustomProviders`).
-    let info = crate::providers::resolve(&settings, provider.as_str())
+    let info = crate::providers::resolve(&settings, &pair.provider)
         .ok_or(ChatError::UnknownProvider)?;
+    let pair = crate::providers::effective_pair(&settings, &info.id, &pair.model, &model_catalog)
+        .map(|(provider, model)| crate::pair::EffectivePair { provider, model })
+        .unwrap_or(pair);
     let max_iterations = crate::settings::max_tool_iterations(&settings);
     if info.base_url.trim().is_empty() {
         return Err(ChatError::MissingEndpoint);
     }
-    let model = if task.model.trim().is_empty() {
-        &project.model
+    // The local provider runs the selected task/project model like any other provider;
+    // `localModel` is only the fallback when the resolved provider is local with an empty model.
+    let fallback_local = if info.id == "local" && pair.model.is_empty() {
+        settings
+            .get("localModel")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
     } else {
-        &task.model
+        ""
     };
-    // No key configured means no Authorization header; never a placeholder credential.
-    // The local provider is configured by `localEndpoint` and `localModel` alone.
-    let local_model = (info.id == "local")
-        .then(|| {
-            settings
-                .get("localModel")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-        })
-        .flatten();
-    let model = local_model.unwrap_or(model).trim().to_owned();
+    let model = if pair.model.is_empty() {
+        if crate::pair::model_compatible("local", fallback_local, &model_catalog) {
+            fallback_local.to_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        pair.model.clone()
+    };
     if model.is_empty() {
         return Err(ChatError::MissingModel);
     }
-    let model_catalog = crate::models::ModelCatalog::for_store(store);
-    let opencode_free = info.id == "opencode"
-        && crate::models::model_is_free(
-            "opencode",
-            &model,
-            model_catalog.free_for("opencode", &model),
-        );
+    if let Some(refusal) = crate::providers::pair_refusal(&info.id, &model, &model_catalog) {
+        return Err(ChatError::Provider(ada_llm::chat::ChatError::Provider(
+            refusal.to_owned(),
+        )));
+    }
+    let model_free = crate::models::declared_free(&model_catalog, &info.id, &model);
+    let opencode_free = info.id == "opencode" && model_free;
     let key_sources = control
         .key_sources
         .clone()
         .unwrap_or_else(KeySources::live);
     // Free OpenCode models run through the installed CLI and never need a stored credential:
     // skip the key lookup entirely for that route.
-    let (key_source, api_key) = if opencode_free {
-        (None, None)
+    let resolved_credential = if opencode_free {
+        None
     } else {
-        let configured_key = crate::providers::configured_key_with_source_in(
-            &settings,
-            Some(keyring),
-            &info.id,
-            &key_sources,
-        );
-        (
-            configured_key.as_ref().map(|key| key.source),
-            configured_key.map(|key| key.value),
-        )
+        crate::providers::resolve_credential(&settings, Some(keyring), &info.id, &key_sources)
     };
+    let credential_key_fact = resolved_credential.as_ref().map(|credential| {
+        (
+            credential.source,
+            crate::providers::credential_fingerprint(
+                &info.id,
+                credential.source,
+                &credential.value,
+            ),
+        )
+    });
+    if let (Some(store), Some(credential), Some((source, _fingerprint))) =
+        (&key_sources.credential_store, &resolved_credential, credential_key_fact)
+    {
+        // A known-rejected unchanged credential fails before Running, any user message write or
+        // any transport/tool work; fixing the credential changes the fingerprint and lifts it.
+        if store.fact_for(&info.id, Some(credential)).state
+            == crate::providers::CredentialState::Rejected
+        {
+            return Err(ChatError::AuthRejected {
+                provider: info.id.clone(),
+                source,
+                status: None,
+            });
+        }
+    }
+    let key_source = resolved_credential
+        .as_ref()
+        .map(|credential| credential.source);
+    let api_key = resolved_credential.map(|credential| credential.value);
     if info.key_required && api_key.is_none() {
         return Err(ChatError::MissingKey);
     }
@@ -1706,11 +2086,7 @@ fn run_turn(
             return Err(ChatError::MissingKey);
         }
     }
-    let declared_efforts = model_catalog.declared_efforts(
-        &info.id,
-        &model,
-        &info.efforts,
-    );
+    let declared_efforts = model_catalog.declared_efforts(&info.id, &model);
     let model_max_context = model_catalog
         .context_for(&info.id, &model)
         .or(info.context_tokens);
@@ -1727,6 +2103,7 @@ fn run_turn(
     } else {
         ordinal
     };
+    let mut reasoning = String::new();
     // The reply's id is decided now, not when the text is complete: the views key the row they
     // stream by it, so the form state they save against it is not orphaned when the turn ends.
     let reply_id = MessageId::new(uuid::Uuid::new_v4().to_string()).map_err(StoreError::from)?;
@@ -1782,12 +2159,26 @@ fn run_turn(
         base.push_str("\n\n");
         base.push_str(&crate::tools::code_mode_prompt(&task_env));
     }
-    let specialist_availability: fn(&str) -> bool = specialist_cli_available;
-    if let Some(block) =
-        specialist_prompt_block(&project, &settings, &task_env, specialist_availability)
-    {
+    let route = if opencode_free {
+        crate::tools::TurnRoute::Cli
+    } else {
+        crate::tools::TurnRoute::Native
+    };
+    if route == crate::tools::TurnRoute::Native {
         base.push_str("\n\n");
-        base.push_str(&block);
+        base.push_str(&questions_prompt_block());
+        let specialist_availability: fn(&str) -> bool = specialist_cli_available;
+        base.push_str("\n\n");
+        base.push_str(&specialist_prompt_block(
+            &project,
+            &settings,
+            &task_env,
+            specialist_availability,
+        ));
+        if crate::jev::enabled(&settings) {
+            base.push_str("\n\n");
+            base.push_str(&jev_prompt_block());
+        }
     }
     if let Some(machine) = machine {
         base.push_str("\n\n");
@@ -1879,7 +2270,12 @@ fn run_turn(
             extra.extend(crate::integrations::turn_tools(&settings));
             extra.extend(crate::tools::local_boost_tools(&settings));
             extra.extend(working_memory::tool_specs());
-            crate::tools::turn_tools_with(code_mode, extra)
+            crate::tools::turn_tools_for_route(
+                code_mode,
+                extra,
+                route,
+                crate::jev::enabled(&settings),
+            )
         },
     };
     // Orchestrator rotation chain (`describeOrchestratorTargets`, legacy `runner.ts:595-610`),
@@ -2004,6 +2400,10 @@ fn run_turn(
         });
     let (mut input_tokens, mut output_tokens, mut cost_usd, mut cache_tokens) =
         (0_u64, 0_u64, 0.0_f64, 0_u64);
+    // Cost honesty is tracked per completed model call of this turn; nothing is carried across
+    // turns (each turn resets to zero).
+    let mut cost_calls = 0_u64;
+    let mut unknown_cost_call = false;
     let mut last_context_tokens: Option<u64> = previous_context_tokens;
     let mut last_report_estimate = context_estimate;
     let mut last_compaction_estimate = 0_u64;
@@ -2019,8 +2419,13 @@ fn run_turn(
     // `steer` hands a message written during the turn to the model before the next call; `queue`
     // leaves it for the turn that follows (legacy `runner.ts:2017` and `inboxMiddleware`).
     let steer = settings.get("followUpBehavior").and_then(Value::as_str) != Some("queue");
-    let result = (|| {
+    let mut result = (|| {
         if opencode_free {
+            (control.on_event)(TurnEvent::Activity {
+                phase: "requesting",
+                tool: None,
+                tool_call_id: None,
+            });
             let prompt = opencode_cli_prompt(&request.messages);
             let turn = run_opencode_cli_turn(
                 cli_route,
@@ -2032,15 +2437,29 @@ fn run_turn(
                 request.effort.as_deref(),
                 &cancel,
                 &settings,
+                &mut next_ordinal,
                 control,
             )?;
             text = turn.text;
+            reasoning = turn.reasoning;
             input_tokens = turn.tokens_in;
             output_tokens = turn.tokens_out;
             cache_tokens = turn.cache_tokens;
             if turn.tokens_in > 0 {
                 last_context_tokens = Some(turn.tokens_in);
             }
+            let cost_known = turn_cost_known(model_free, cost_calls, unknown_cost_call);
+            emit_turn_usage(
+                control,
+                last_context_tokens,
+                model_max_context,
+                input_tokens,
+                output_tokens,
+                cache_tokens,
+                cost_usd,
+                cost_known,
+                false,
+            );
             return Ok(());
         }
         for _ in 0..max_iterations {
@@ -2066,7 +2485,20 @@ fn run_turn(
                 let threshold_reached = u128::from(used) * 100
                     >= u128::from(max_context) * u128::from(COMPACTION_THRESHOLD_PERCENT);
                 if threshold_reached && current_estimate > last_compaction_estimate {
-                    let outcome = compact_context(
+                    let cost_known =
+                        turn_cost_known(model_free, cost_calls, unknown_cost_call);
+                    emit_turn_usage(
+                        control,
+                        last_context_tokens,
+                        model_max_context,
+                        input_tokens,
+                        output_tokens,
+                        cache_tokens,
+                        cost_usd,
+                        cost_known,
+                        true,
+                    );
+                    let outcome = match compact_context(
                         store,
                         task_id,
                         &mut request,
@@ -2078,7 +2510,25 @@ fn run_turn(
                         &task_env,
                         &mut transport,
                         !summary_disabled,
-                    )?;
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            let cost_known =
+                                turn_cost_known(model_free, cost_calls, unknown_cost_call);
+                            emit_turn_usage(
+                                control,
+                                last_context_tokens,
+                                model_max_context,
+                                input_tokens,
+                                output_tokens,
+                                cache_tokens,
+                                cost_usd,
+                                cost_known,
+                                false,
+                            );
+                            return Err(error);
+                        }
+                    };
                     if outcome.summary_failed {
                         summary_disabled = true;
                     }
@@ -2087,9 +2537,23 @@ fn run_turn(
                         last_report_estimate = estimate_request_tokens(&request.messages);
                     }
                     last_compaction_estimate = estimate_request_tokens(&request.messages);
+                    let cost_known =
+                        turn_cost_known(model_free, cost_calls, unknown_cost_call);
+                    emit_turn_usage(
+                        control,
+                        last_context_tokens,
+                        model_max_context,
+                        input_tokens,
+                        output_tokens,
+                        cache_tokens,
+                        cost_usd,
+                        cost_known,
+                        false,
+                    );
                 }
             }
             text.clear();
+            reasoning.clear();
             let mut visible: usize;
             let mut calls = Vec::new();
             let mut call_retried = false;
@@ -2100,17 +2564,27 @@ fn run_turn(
                 }
                 let call_estimate = estimate_request_tokens(&request.messages);
                 text.clear();
+                reasoning.clear();
                 calls.clear();
                 visible = 0;
                 let base_usage = (input_tokens, output_tokens, cost_usd, cache_tokens);
                 let base_context = last_context_tokens;
+                let base_cost_calls = cost_calls;
+                let base_unknown_cost_call = unknown_cost_call;
                 let mut iteration_in = 0_u64;
                 let mut iteration_out = 0_u64;
                 let mut iteration_cost = 0.0_f64;
                 let mut iteration_cache_hit = 0_u64;
+                let mut iteration_cost_known = false;
+                let mut iteration_used = false;
                 let mut content_guard = RepetitionGuard::new();
                 let mut reasoning_guard = RepetitionGuard::new();
                 let mut repeated = false;
+                (control.on_event)(TurnEvent::Activity {
+                    phase: "requesting",
+                    tool: None,
+                    tool_call_id: None,
+                });
                 let streamed = streamed_with_chain(
                     request.clone(),
                     &mut chain,
@@ -2144,7 +2618,17 @@ fn run_turn(
                                 return;
                             }
                             ChatEvent::ReasoningDelta { text } => {
-                                if reasoning_guard.stop_at(text).is_some() {
+                                let stop = reasoning_guard.stop_at(text);
+                                let piece = &text[..stop.unwrap_or(text.len())];
+                                if !piece.is_empty() {
+                                    reasoning.push_str(piece);
+                                    (control.on_event)(TurnEvent::Model(
+                                        ChatEvent::ReasoningDelta {
+                                            text: piece.to_owned(),
+                                        },
+                                    ));
+                                }
+                                if stop.is_some() {
                                     repeated = true;
                                     cancel.store(true, Ordering::Release);
                                 }
@@ -2161,6 +2645,33 @@ fn run_turn(
                                 iteration_out = *o;
                                 iteration_cache_hit = *hit;
                                 iteration_cost = c.unwrap_or(0.0);
+                                iteration_cost_known =
+                                    c.is_some_and(|value| value.is_finite());
+                                iteration_used = true;
+                                let calls = base_cost_calls.saturating_add(1);
+                                let unknown =
+                                    base_unknown_cost_call || !iteration_cost_known;
+                                let context = if *i > 0 { Some(*i) } else { base_context };
+                                emit_turn_usage(
+                                    control,
+                                    context,
+                                    model_max_context,
+                                    base_usage
+                                        .0
+                                        .saturating_add(iteration_in)
+                                        .min(i64::MAX as u64),
+                                    base_usage
+                                        .1
+                                        .saturating_add(iteration_out)
+                                        .min(i64::MAX as u64),
+                                    base_usage
+                                        .3
+                                        .saturating_add(iteration_cache_hit)
+                                        .min(i64::MAX as u64),
+                                    (base_usage.2 + iteration_cost).min(f64::MAX),
+                                    turn_cost_known(model_free, calls, unknown),
+                                    false,
+                                );
                             }
                             ChatEvent::ToolCalls(batch) => {
                                 calls.extend(batch.iter().cloned());
@@ -2181,6 +2692,10 @@ fn run_turn(
                 cache_tokens = cache_tokens
                     .saturating_add(iteration_cache_hit)
                     .min(i64::MAX as u64);
+                if iteration_used {
+                    cost_calls = base_cost_calls.saturating_add(1);
+                    unknown_cost_call = base_unknown_cost_call || !iteration_cost_known;
+                }
                 if iteration_in > 0 {
                     last_context_tokens = Some(iteration_in);
                     last_report_estimate = call_estimate;
@@ -2190,25 +2705,70 @@ fn run_turn(
                     return Err(ChatError::RepetitionLoop);
                 }
                 match streamed {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        if let (Some(store), Some((source, fingerprint))) =
+                            (&key_sources.credential_store, credential_key_fact)
+                        {
+                            store.mark_accepted(&info.id, source, fingerprint);
+                        }
+                        break;
+                    }
                     Err(error) => {
+                        if let Some(status) = auth_rejection_status(&error) {
+                            if let (Some(store), Some((source, fingerprint))) =
+                                (&key_sources.credential_store, credential_key_fact)
+                            {
+                                store.mark_rejected(&info.id, source, fingerprint);
+                            }
+                            return Err(ChatError::AuthRejected {
+                                provider: info.id.clone(),
+                                source: key_source.unwrap_or(CredentialSource::None),
+                                status: Some(status),
+                            });
+                        }
                         if !stream_retried
                             && visible == 0
                             && calls.is_empty()
+                            && reasoning.is_empty()
                             && stream_interrupted(&error)
                         {
                             stream_retried = true;
+                            (control.on_event)(TurnEvent::Activity {
+                                phase: "retrying",
+                                tool: None,
+                                tool_call_id: None,
+                            });
                             input_tokens = base_usage.0;
                             output_tokens = base_usage.1;
                             cost_usd = base_usage.2;
                             cache_tokens = base_usage.3;
+                            cost_calls = base_cost_calls;
+                            unknown_cost_call = base_unknown_cost_call;
                             last_context_tokens = base_context;
                             last_report_estimate = call_estimate;
                             continue;
                         }
                         if !call_retried && context_window_message(&error).is_some() {
                             call_retried = true;
-                            let outcome = compact_context(
+                            (control.on_event)(TurnEvent::Activity {
+                                phase: "retrying",
+                                tool: None,
+                                tool_call_id: None,
+                            });
+                            let cost_known =
+                                turn_cost_known(model_free, cost_calls, unknown_cost_call);
+                            emit_turn_usage(
+                                control,
+                                last_context_tokens,
+                                model_max_context,
+                                input_tokens,
+                                output_tokens,
+                                cache_tokens,
+                                cost_usd,
+                                cost_known,
+                                true,
+                            );
+                            let outcome = match compact_context(
                                 store,
                                 task_id,
                                 &mut request,
@@ -2220,13 +2780,47 @@ fn run_turn(
                                 &task_env,
                                 &mut transport,
                                 !summary_disabled,
-                            )?;
+                            ) {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    let cost_known = turn_cost_known(
+                                        model_free,
+                                        cost_calls,
+                                        unknown_cost_call,
+                                    );
+                                    emit_turn_usage(
+                                        control,
+                                        last_context_tokens,
+                                        model_max_context,
+                                        input_tokens,
+                                        output_tokens,
+                                        cache_tokens,
+                                        cost_usd,
+                                        cost_known,
+                                        false,
+                                    );
+                                    return Err(error);
+                                }
+                            };
                             if outcome.summary_failed {
                                 summary_disabled = true;
                             }
                             last_context_tokens = None;
                             last_report_estimate = estimate_request_tokens(&request.messages);
                             last_compaction_estimate = last_report_estimate;
+                            let cost_known =
+                                turn_cost_known(model_free, cost_calls, unknown_cost_call);
+                            emit_turn_usage(
+                                control,
+                                last_context_tokens,
+                                model_max_context,
+                                input_tokens,
+                                output_tokens,
+                                cache_tokens,
+                                cost_usd,
+                                cost_known,
+                                false,
+                            );
                             if cancel.load(Ordering::Acquire) {
                                 return Err(ada_llm::chat::ChatError::Cancelled.into());
                             }
@@ -2276,12 +2870,18 @@ fn run_turn(
                 next_ordinal,
                 now(),
             )?;
+            assistant.reasoning =
+                Some(std::mem::take(&mut reasoning)).filter(|text| !text.trim().is_empty());
             for call in &calls {
                 assistant.evidence.push(tool_evidence(
                     EvidenceKind::ToolCall,
                     serde_json::to_string(call).map_err(StoreError::from)?,
                 ));
             }
+            // The step is announced before the persisted message can become visible.
+            (control.on_event)(TurnEvent::AssistantStep {
+                task_id: task_id.clone(),
+            });
             persist_step(
                 store,
                 &assistant,
@@ -2289,9 +2889,6 @@ fn run_turn(
                 "Assistant tool calls saved",
                 json!({"count":calls.len()}),
             )?;
-            (control.on_event)(TurnEvent::AssistantStep {
-                task_id: task_id.clone(),
-            });
             next_ordinal = next_ordinal.checked_add(1).ok_or(ChatError::OrdinalLimit)?;
             request.messages.push(provider_message(&assistant)?);
             for call in calls {
@@ -2513,6 +3110,33 @@ fn run_turn(
                                     break;
                                 }
                                 Err(error) => {
+                                    // Early `delegate` failures (no target, invalid package, missing
+                                    // data folder) never reached the run path, so record the one
+                                    // `specialist.error` event here; run failures already emitted it
+                                    // and returned an `Ok` response, so this never duplicates it.
+                                    let mut payload = json!({
+                                        "target": &target,
+                                        "error": &error,
+                                        "callId": &call.id,
+                                    });
+                                    if let Some(objective) = serde_json::from_str::<Value>(
+                                        &call.function.arguments,
+                                    )
+                                    .ok()
+                                    .and_then(|args| {
+                                        args.pointer("/context/objective")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)
+                                    }) {
+                                        payload["objective"] = json!(objective);
+                                    }
+                                    let _ = store.events().append(&EventDraft {
+                                        task_id: task_id.clone(),
+                                        at: now(),
+                                        kind: "specialist.error".into(),
+                                        summary: "specialist.error".into(),
+                                        payload,
+                                    });
                                     final_result = Err(error);
                                     break;
                                 }
@@ -2543,7 +3167,7 @@ fn run_turn(
                         })
                         .map_err(|error| error.to_string());
                         let ended = notice(
-                            if result.is_ok() { "finished" } else { "denied" },
+                            if result.is_ok() { "completed" } else { "failed" },
                             if result.is_ok() { "Tool completed" } else { "Tool denied" },
                         );
                         (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
@@ -2711,7 +3335,7 @@ fn run_turn(
                             }
                         })();
                         let ended = notice(
-                            if result.is_ok() { "finished" } else { "denied" },
+                            if result.is_ok() { "completed" } else { "failed" },
                             if result.is_ok() { "Tool completed" } else { "Tool denied" },
                         );
                         (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
@@ -2753,9 +3377,9 @@ fn run_turn(
                             &mut |state| set_task_state(store, task_id, state),
                         );
                         let (status, summary) = if result.is_ok() {
-                            ("finished", "Tool completed")
+                            ("completed", "Tool completed")
                         } else {
-                            ("denied", "Tool failed")
+                            ("failed", "Tool failed")
                         };
                         let ended = notice(status, summary);
                         (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
@@ -2773,7 +3397,7 @@ fn run_turn(
                         (events.borrow_mut())(TurnEvent::Tool(notice("started", "Tool started")));
                         let res = crate::tools::project_analyses_tool(store, &project.id);
                         let ended = notice(
-                            if res.is_ok() { "finished" } else { "denied" },
+                            if res.is_ok() { "completed" } else { "failed" },
                             if res.is_ok() { "Tool completed" } else { "Tool failed" },
                         );
                         (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
@@ -2793,11 +3417,68 @@ fn run_turn(
                             &call.function.arguments,
                         );
                         let ended = notice(
-                            if res.is_ok() { "finished" } else { "denied" },
+                            if res.is_ok() { "completed" } else { "failed" },
                             if res.is_ok() { "Tool completed" } else { "Tool failed" },
                         );
                         (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
                         Some((res, vec![ended]))
+                    }
+                    "jev_route" | "jev_review" => {
+                        let name = call.function.name.clone();
+                        let mode = if name == "jev_route" { "route" } else { "review" };
+                        let notice = |status, summary| ToolEvent {
+                            tool: name.clone(),
+                            call_id: call.id.clone(),
+                            status,
+                            summary,
+                        };
+                        (events.borrow_mut())(TurnEvent::Tool(notice("started", "Tool started")));
+                        let result = (|| -> Result<serde_json::Value, String> {
+                            // Validation runs before any settings, key or network work: an invalid
+                            // call is a tool error, sends no request and writes no `jev.consult`.
+                            let args = jev_consult_args(mode, &call.function.arguments)?;
+                            let settings =
+                                crate::usage::stored_settings(store).map_err(|e| e.to_string())?;
+                            let outcome = crate::jev::choice_result_ref(
+                                &settings,
+                                keyring,
+                                &args.state,
+                                &args.question,
+                                &args.options,
+                            );
+                            let result = jev_consult_result(mode, outcome);
+                            let ok = result.get("ok").and_then(Value::as_bool) == Some(true);
+                            let mut payload = result.clone();
+                            payload["consultId"] = json!(uuid::Uuid::new_v4().to_string());
+                            payload["callId"] = json!(call.id);
+                            payload["question"] = json!(args.question);
+                            store
+                                .events()
+                                .append(&EventDraft {
+                                    task_id: task_id.clone(),
+                                    at: now(),
+                                    kind: "jev.consult".into(),
+                                    summary: if ok {
+                                        format!("Jev {mode} consultation")
+                                    } else {
+                                        format!("Jev {mode} consultation failed")
+                                    },
+                                    payload,
+                                })
+                                .map_err(|e| e.to_string())?;
+                            Ok(result)
+                        })();
+                        let (status, summary) = match &result {
+                            Ok(value)
+                                if value.get("ok").and_then(Value::as_bool) == Some(true) =>
+                            {
+                                ("completed", "Tool completed")
+                            }
+                            _ => ("failed", "Tool failed"),
+                        };
+                        let ended = notice(status, summary);
+                        (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
+                        Some((result, vec![ended]))
                     }
                     _ => None,
                 }
@@ -2848,7 +3529,7 @@ fn run_turn(
                                 Err(format!("Unknown integration tool {}", call.function.name))
                             });
                             let ended = notice(
-                                if res.is_ok() { "finished" } else { "denied" },
+                                if res.is_ok() { "completed" } else { "failed" },
                                 if res.is_ok() { "Tool completed" } else { "Tool failed" },
                             );
                             (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
@@ -2907,7 +3588,7 @@ fn run_turn(
                         summary,
                     };
                     (events.borrow_mut())(TurnEvent::Tool(notice("started", "Tool started")));
-                    let ended = notice("denied", "Tool denied");
+                    let ended = notice("failed", "Tool denied");
                     (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
                     notices.push(ended);
                     REPEATED_FAILURE_RESULT.to_owned()
@@ -2919,7 +3600,7 @@ fn run_turn(
                         summary,
                     };
                     (events.borrow_mut())(TurnEvent::Tool(notice("started", "Tool started")));
-                    let ended = notice("denied", "Tool denied");
+                    let ended = notice("failed", "Tool denied");
                     (events.borrow_mut())(TurnEvent::Tool(ended.clone()));
                     notices.push(ended);
                     refusal
@@ -3084,16 +3765,30 @@ fn run_turn(
                     );
                 }
                 // Tool notices contain fixed summaries; never arguments, file bodies or stdout.
+                let status = if cancel.load(Ordering::Acquire) {
+                    "cancelled"
+                } else {
+                    notices
+                        .iter()
+                        .rev()
+                        .find(|notice| notice.status != "started")
+                        .map(|notice| notice.status)
+                        .unwrap_or(if tool_result_failed(&body) {
+                            "failed"
+                        } else {
+                            "completed"
+                        })
+                };
                 let mut result = message(task_id, MessageRole::Tool, body, next_ordinal, now())?;
                 result
                     .evidence
-                    .push(tool_evidence(EvidenceKind::ToolResult, call.id.clone()));
+                    .push(tool_result_evidence(call.id.clone(), status));
                 // Re-read concurrent edits; grants remain exclusively in the broker's memory.
                 let mut current = store.tasks().get(task_id)?.ok_or(ChatError::TaskNotFound)?;
                 current.updated_at = now().max(current.updated_at);
                 store.tasks().update_with_message_event(&current, TaskState::Running, Some(&result), &EventDraft {
                     task_id: task_id.clone(), at: current.updated_at, kind: "chat.tool".into(), summary: "Tool result saved".into(),
-                    payload: json!({"callId":call.id,"tool":call.function.name,"status":notices.last().map(|e| e.status)}),
+                    payload: json!({"callId":call.id,"tool":call.function.name,"status":status}),
                 })?;
                 next_ordinal = next_ordinal.checked_add(1).ok_or(ChatError::OrdinalLimit)?;
                 request.messages.push(provider_message(&result)?);
@@ -3107,21 +3802,33 @@ fn run_turn(
             provider: info.id.clone(),
         })
     })();
+    (control.on_event)(TurnEvent::Activity {
+        phase: "finishing",
+        tool: None,
+        tool_call_id: None,
+    });
     // Re-read to preserve edits made while the HTTP stream was running.
     task = store.tasks().get(task_id)?.ok_or(ChatError::TaskNotFound)?;
     let at = now().max(task.updated_at);
-    let assistant = if text.trim().is_empty() {
+    let final_reasoning =
+        Some(std::mem::take(&mut reasoning)).filter(|text| !text.trim().is_empty());
+    let assistant = if text.trim().is_empty() && final_reasoning.is_none() {
         None
     } else {
-        Some(message_with_id(
+        let mut assistant = message_with_id(
             task_id,
             reply_id.clone(),
             MessageRole::Assistant,
             text.clone(),
             next_ordinal,
             at,
-        )?)
+        )?;
+        assistant.reasoning = final_reasoning;
+        Some(assistant)
     };
+    if result.is_ok() && assistant.is_none() {
+        result = Err(ChatError::EmptyResponse);
+    }
     task.state = if result.is_ok() {
         TaskState::Done
     } else {
@@ -3149,9 +3856,12 @@ fn run_turn(
     } else {
         f64::MAX
     };
+    let outcome = outcome_name(&result);
+    let cost_known = turn_cost_known(model_free, cost_calls, unknown_cost_call);
     let mut payload = json!({"messageId":assistant.as_ref().map(|m| &m.id), "error":task.error,
         "inputTokens":input_tokens,"outputTokens":output_tokens,"costUsd":cost_usd,
-        "cacheTokens":cache_tokens});
+        "costKnown":cost_known,
+        "cacheTokens":cache_tokens,"turnId":turn_id,"outcome":outcome});
     if let Some(context_tokens) = last_context_tokens {
         payload["contextTokens"] = json!(context_tokens);
     }
@@ -3202,7 +3912,8 @@ fn run_turn(
             kind: "chat.error".into(),
             summary: "Could not persist assistant message".into(),
             payload: json!({"error":task.error,"partialText":task.result,
-                "cacheTokens":cache_tokens}),
+                "costKnown":cost_known,
+                "cacheTokens":cache_tokens,"turnId":turn_id,"outcome":"failed"}),
         };
         if store
             .tasks()
@@ -3229,6 +3940,7 @@ fn run_turn(
         input_tokens,
         output_tokens,
         cost_usd,
+        cost_known,
     })
 }
 
@@ -3238,7 +3950,7 @@ fn streamed_with_chain(
     mut request: ChatRequest,
     chain: &mut Vec<freechain::Target>,
     provider: &str,
-    key_source: Option<KeySource>,
+    key_source: Option<CredentialSource>,
     settings: &Value,
     keyring: &dyn Keyring,
     store: &Store,
@@ -3294,6 +4006,7 @@ fn streamed_with_chain(
 
 struct CliTurnResult {
     text: String,
+    reasoning: String,
     tokens_in: u64,
     tokens_out: u64,
     cache_tokens: u64,
@@ -3327,6 +4040,41 @@ fn last_cli_session(store: &Store, task_id: &TaskId) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Appends one whole CLI part to the running body, emitting the separator delta between parts so
+/// the views' plain concatenation equals the persisted string.
+fn emit_cli_part(
+    current: &mut String,
+    part: &str,
+    reasoning_part: bool,
+    emit: &mut dyn FnMut(TurnEvent),
+) {
+    if part.is_empty() {
+        return;
+    }
+    if !current.is_empty() {
+        current.push('\n');
+        if reasoning_part {
+            emit(TurnEvent::Model(ChatEvent::ReasoningDelta {
+                text: "\n".to_owned(),
+            }));
+        } else {
+            emit(TurnEvent::Model(ChatEvent::Delta {
+                text: "\n".to_owned(),
+            }));
+        }
+    }
+    current.push_str(part);
+    if reasoning_part {
+        emit(TurnEvent::Model(ChatEvent::ReasoningDelta {
+            text: part.to_owned(),
+        }));
+    } else {
+        emit(TurnEvent::Model(ChatEvent::Delta {
+            text: part.to_owned(),
+        }));
+    }
+}
+
 /// Runs one chat turn with a free OpenCode model through the installed official CLI in the
 /// project folder. The CLI owns its environment: ADA injects, copies, prints and logs no secret. NDJSON
 /// events are mapped to chat text/reasoning/tool events; the final text, usage, session and
@@ -3342,6 +4090,7 @@ fn run_opencode_cli_turn(
     effort: Option<&str>,
     cancel: &Arc<AtomicBool>,
     settings: &Value,
+    next_ordinal: &mut i64,
     control: &mut TurnControl<'_>,
 ) -> Result<CliTurnResult, ChatError> {
     let minutes = settings
@@ -3366,30 +4115,33 @@ fn run_opencode_cli_turn(
     let mut tokens_out = 0_u64;
     let mut cache_tokens = 0_u64;
     let mut seen_session = session.clone();
+    // The exact sequence the views concatenate: whole parts separated by one `\n`, no separator
+    // at the ends. The same string is persisted as the assistant body.
+    let mut normalized_text = String::new();
+    let mut reasoning = String::new();
+    let mut last_call_id = String::new();
+    let mut cli_call_seq = 0_u64;
+    let mut seen_calls = std::collections::HashSet::new();
     let result = route.run(&opts, cancel.as_ref(), &mut |event| {
         match event.kind {
             "text" => {
-                if let Some(delta) = event
+                if let Some(part) = event
                     .payload
                     .get("output")
                     .and_then(Value::as_str)
                     .filter(|text| !text.is_empty())
                 {
-                    (control.on_event)(TurnEvent::Model(ChatEvent::Delta {
-                        text: delta.to_owned(),
-                    }));
+                    emit_cli_part(&mut normalized_text, part, false, &mut *control.on_event);
                 }
             }
             "thinking" => {
-                if let Some(delta) = event
+                if let Some(part) = event
                     .payload
                     .get("output")
                     .and_then(Value::as_str)
                     .filter(|text| !text.is_empty())
                 {
-                    (control.on_event)(TurnEvent::Model(ChatEvent::ReasoningDelta {
-                        text: delta.to_owned(),
-                    }));
+                    emit_cli_part(&mut reasoning, part, true, &mut *control.on_event);
                 }
             }
             "tool.call" => {
@@ -3400,12 +4152,62 @@ fn run_opencode_cli_turn(
                     .filter(|name| !name.is_empty())
                     .map(|name| truncate_chars(name, 80))
                     .unwrap_or_else(|| "tool".to_owned());
-                let call_id = event
+                let raw_call_id = event
                     .payload
                     .get("callId")
                     .and_then(Value::as_str)
                     .map(|id| truncate_chars(id, 120))
                     .unwrap_or_default();
+                let call_id = if raw_call_id.is_empty() {
+                    cli_call_seq += 1;
+                    format!("cli-call-{cli_call_seq}")
+                } else {
+                    raw_call_id
+                };
+                if !seen_calls.insert(call_id.clone()) {
+                    return Ok(());
+                }
+                last_call_id = call_id.clone();
+                let input = event
+                    .payload
+                    .get("input")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or("{}")
+                    .to_owned();
+                let call = ada_llm::chat::ToolCall {
+                    id: call_id.clone(),
+                    kind: "function".into(),
+                    function: ToolFunction {
+                        name: tool.clone(),
+                        arguments: input,
+                    },
+                };
+                let body = std::mem::take(&mut normalized_text);
+                let step_reasoning =
+                    Some(std::mem::take(&mut reasoning)).filter(|text| !text.trim().is_empty());
+                let mut assistant =
+                    message(task_id, MessageRole::Assistant, body, *next_ordinal, now())
+                        .map_err(|error| error.to_string())?;
+                assistant.reasoning = step_reasoning;
+                assistant.evidence.push(tool_evidence(
+                    EvidenceKind::ToolCall,
+                    serde_json::to_string(&call).map_err(|error| error.to_string())?,
+                ));
+                (control.on_event)(TurnEvent::AssistantStep {
+                    task_id: task_id.clone(),
+                });
+                persist_step(
+                    store,
+                    &assistant,
+                    "chat.tool_calls",
+                    "Assistant tool calls saved",
+                    json!({"count": 1, "route": "cli"}),
+                )
+                .map_err(|error| error.to_string())?;
+                *next_ordinal = next_ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| ChatError::OrdinalLimit.to_string())?;
                 (control.on_event)(TurnEvent::Tool(ToolEvent {
                     tool,
                     call_id,
@@ -3421,22 +4223,71 @@ fn run_opencode_cli_turn(
                     .filter(|name| !name.is_empty())
                     .map(|name| truncate_chars(name, 80))
                     .unwrap_or_else(|| "tool".to_owned());
-                let call_id = event
+                let raw_call_id = event
                     .payload
                     .get("callId")
                     .and_then(Value::as_str)
                     .map(|id| truncate_chars(id, 120))
                     .unwrap_or_default();
+                let call_id = if raw_call_id.is_empty() {
+                    last_call_id.clone()
+                } else {
+                    raw_call_id
+                };
                 let failed = event
                     .payload
                     .get("error")
                     .is_some_and(|error| !error.is_null());
+                let status = if cancel.load(Ordering::Acquire) {
+                    "cancelled"
+                } else if failed {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                let summary = match status {
+                    "cancelled" => "Tool cancelled",
+                    "failed" => "Tool failed",
+                    _ => "Tool completed",
+                };
+                let output = event
+                    .payload
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let error_text = event
+                    .payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let body = if failed && !error_text.trim().is_empty() {
+                    json!({"ok": false, "error": error_text}).to_string()
+                } else {
+                    output.to_owned()
+                };
                 (control.on_event)(TurnEvent::Tool(ToolEvent {
-                    tool,
-                    call_id,
-                    status: "finished",
-                    summary: if failed { "Tool failed" } else { "Tool completed" },
+                    tool: tool.clone(),
+                    call_id: call_id.clone(),
+                    status,
+                    summary,
                 }));
+                let mut result_message =
+                    message(task_id, MessageRole::Tool, body, *next_ordinal, now())
+                        .map_err(|error| error.to_string())?;
+                result_message
+                    .evidence
+                    .push(tool_result_evidence(call_id.clone(), status));
+                persist_step(
+                    store,
+                    &result_message,
+                    "chat.tool",
+                    "Tool result saved",
+                    json!({"callId": call_id, "tool": tool, "status": status, "route": "cli"}),
+                )
+                .map_err(|error| error.to_string())?;
+                *next_ordinal = next_ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| ChatError::OrdinalLimit.to_string())?;
             }
             "result" => {
                 if let Some(value) = event.payload.get("tokensIn").and_then(Value::as_u64) {
@@ -3499,7 +4350,8 @@ fn run_opencode_cli_turn(
         payload: audit,
     })?;
     Ok(CliTurnResult {
-        text: outcome.text,
+        text: normalized_text,
+        reasoning,
         tokens_in: outcome.tokens_in.max(tokens_in),
         tokens_out: outcome.tokens_out.max(tokens_out),
         cache_tokens: outcome.cache_tokens.max(cache_tokens),
@@ -3536,6 +4388,7 @@ fn queued_follow_up(
     text: &str,
     display: Option<&str>,
     attachments: &[String],
+    request_id: String,
 ) -> Result<FollowUp, ChatError> {
     if text.trim().is_empty() {
         return Err(ChatError::BlankText);
@@ -3546,6 +4399,7 @@ fn queued_follow_up(
         text: text.to_owned(),
         display: display.map(str::to_owned),
         attachments: attachments.to_vec(),
+        request_id: Some(request_id),
     })
 }
 
@@ -3559,6 +4413,139 @@ fn cancelled(result: &Result<(), ChatError>) -> bool {
     )
 }
 
+/// The terminal outcome name of one finished turn, as the views and the persisted event show it.
+fn outcome_name(result: &Result<(), ChatError>) -> &'static str {
+    match result {
+        Ok(()) => "completed",
+        Err(ChatError::EmptyResponse) => "emptyResponse",
+        Err(ChatError::IterationLimit { .. }) => "iterationLimit",
+        Err(ChatError::Provider(ada_llm::chat::ChatError::Cancelled)) => "cancelled",
+        _ => "failed",
+    }
+}
+
+fn outcome_for_error(error: &ChatError) -> &'static str {
+    match error {
+        ChatError::EmptyResponse => "emptyResponse",
+        ChatError::IterationLimit { .. } => "iterationLimit",
+        ChatError::Provider(ada_llm::chat::ChatError::Cancelled) => "cancelled",
+        _ => "failed",
+    }
+}
+
+/// Terminal turn error payload: always carries the terminal marker (`outcome` and `turnId`) and
+/// the send identity (`requestId`) of the turn that failed. Queued follow-ups drained without
+/// starting are reported in FIFO order as `abandonedRequestIds`; the field is omitted when none.
+/// The persisted terminal event of the same turn, when present, supplies its usage fields and
+/// `costKnown`; fields the event lacks stay omitted instead of being invented.
+fn terminal_error_payload(
+    task_id: &TaskId,
+    turn_id: &str,
+    request_id: &str,
+    error: &ChatError,
+    abandoned_request_ids: &[String],
+    persisted: Option<&Value>,
+) -> Value {
+    let cost_known = persisted
+        .and_then(|payload| payload.get("costKnown"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut payload = json!({
+        "taskId": task_id,
+        "turnId": turn_id,
+        "requestId": request_id,
+        "error": error.to_string(),
+        "outcome": outcome_for_error(error),
+        "costKnown": cost_known,
+    });
+    if let Some(persisted) = persisted {
+        for field in [
+            "inputTokens",
+            "outputTokens",
+            "costUsd",
+            "cacheTokens",
+            "contextTokens",
+            "maxContextTokens",
+        ] {
+            if let Some(value) = persisted.get(field).filter(|value| value.is_number()) {
+                payload[field] = value.clone();
+            }
+        }
+    }
+    if let Some(code) = error.code() {
+        payload["code"] = json!(code);
+    }
+    if !abandoned_request_ids.is_empty() {
+        payload["abandonedRequestIds"] = json!(abandoned_request_ids);
+    }
+    payload
+}
+
+/// Non-terminal rejection payload: echoes the request/send identity that caused it and never
+/// carries the terminal turn marker (`outcome`/`turnId`).
+fn rejection_error_payload(task_id: Value, request_id: &str, error: impl Into<String>) -> Value {
+    json!({
+        "taskId": task_id,
+        "requestId": request_id,
+        "error": error.into(),
+    })
+}
+
+/// Non-fatal refused question-answer payload: names the task and question that stay pending and
+/// never carries the terminal turn marker (`outcome`/`turnId`), so the views keep the card and
+/// the running turn alive.
+fn question_refused_payload(
+    task_id: Value,
+    question_id: Value,
+    request_id: &str,
+    error: impl Into<String>,
+) -> Value {
+    json!({
+        "taskId": task_id,
+        "questionId": question_id,
+        "requestId": request_id,
+        "error": error.into(),
+    })
+}
+
+fn new_request_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// The `requestId` a post carries, trimmed and bounded; invalid values are treated as absent.
+fn request_id_from_value(data: &Value) -> Option<String> {
+    data.get("requestId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.chars().count() <= 200)
+        .map(str::to_owned)
+}
+
+/// Sends `ada.chat.activity` when the phase (and named tool/call) changes.
+fn emit_activity<E: Fn(Option<&'static str>, Value) + ?Sized>(
+    last: &mut Option<String>,
+    emit: &E,
+    task_id: &str,
+    turn_id: &str,
+    phase: &'static str,
+    tool: Option<&str>,
+    call_id: Option<&str>,
+) {
+    let key = format!("{phase}|{}|{}", tool.unwrap_or(""), call_id.unwrap_or(""));
+    if last.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    *last = Some(key);
+    let mut data = json!({"taskId": task_id, "turnId": turn_id, "phase": phase});
+    if let Some(tool) = tool {
+        data["tool"] = json!(tool);
+    }
+    if let Some(call_id) = call_id {
+        data["toolCallId"] = json!(call_id);
+    }
+    emit(Some(ACTIVITY), data);
+}
+
 fn tool_evidence(kind: EvidenceKind, reference: String) -> Evidence {
     Evidence {
         kind,
@@ -3568,7 +4555,15 @@ fn tool_evidence(kind: EvidenceKind, reference: String) -> Evidence {
         reference: Some(reference),
         claim: "Tool protocol metadata".into(),
         checked: false,
+        status: None,
     }
+}
+
+/// Tool-result evidence carrying the terminal status the card shows after a reload.
+fn tool_result_evidence(reference: String, status: &str) -> Evidence {
+    let mut evidence = tool_evidence(EvidenceKind::ToolResult, reference);
+    evidence.status = Some(status.to_owned());
+    evidence
 }
 
 /// The content of the synthetic `tool` result sent for a call that never returned one (a turn
@@ -3650,6 +4645,170 @@ fn provider_message(message: &Message) -> Result<ChatMessage, ChatError> {
 
 /// A task's state while it waits on a question: `waiting` while one is pending, `running` once it
 /// settles (legacy `log.updateTask(taskId, {state:"waiting"})` and its restore in `settle`).
+struct JevConsultArgs {
+    question: String,
+    state: Value,
+    options: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JevRouteArgs {
+    question: String,
+    context: String,
+    options: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JevReviewArgs {
+    question: String,
+    changes: String,
+    checklist: Vec<String>,
+}
+
+/// The fixed review verdicts Jev chooses between, with their criteria descriptions.
+fn jev_review_options() -> Vec<(String, String)> {
+    [
+        (
+            "pass",
+            "The changes satisfy the checklist and no blocking problem remains.",
+        ),
+        (
+            "revise",
+            "The changes need specific revisions before completion.",
+        ),
+        (
+            "block",
+            "The changes have a blocking defect, risk or violated requirement.",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, criteria)| (name.to_owned(), criteria.to_owned()))
+    .collect()
+}
+
+/// Validates `jev_route`/`jev_review` arguments against the tool contract before any settings or
+/// network access. Out-of-bound arguments are a tool error and never become a consultation.
+fn jev_consult_args(mode: &str, arguments: &str) -> Result<JevConsultArgs, String> {
+    match mode {
+        "route" => {
+            let args: JevRouteArgs = serde_json::from_str(arguments)
+                .map_err(|error| format!("Invalid jev_route arguments: {error}"))?;
+            let question = args.question.trim().to_owned();
+            if question.is_empty() || question.chars().count() > 2000 {
+                return Err("jev_route needs a question of 1–2000 characters".into());
+            }
+            if args.context.chars().count() > 6000 {
+                return Err("jev_route context is at most 6000 characters".into());
+            }
+            if args.options.len() < 2 || args.options.len() > 8 {
+                return Err("jev_route needs 2–8 options".into());
+            }
+            let mut names = Vec::with_capacity(args.options.len());
+            let mut options = Vec::with_capacity(args.options.len());
+            for raw in args.options {
+                let option = raw.trim().to_owned();
+                if option.is_empty() || option.chars().count() > 200 {
+                    return Err("Each jev_route option is 1–200 characters".into());
+                }
+                if names.iter().any(|name| name == &option) {
+                    return Err(format!(
+                        "jev_route options must be unique; duplicate option {option:?}"
+                    ));
+                }
+                names.push(option.clone());
+                options.push((option.clone(), option));
+            }
+            let state = json!({
+                "mode": "route",
+                "question": question,
+                "context": args.context,
+                "options": names,
+            });
+            Ok(JevConsultArgs {
+                question,
+                state,
+                options,
+            })
+        }
+        "review" => {
+            let args: JevReviewArgs = serde_json::from_str(arguments)
+                .map_err(|error| format!("Invalid jev_review arguments: {error}"))?;
+            let question = args.question.trim().to_owned();
+            if question.is_empty() || question.chars().count() > 2000 {
+                return Err("jev_review needs a question of 1–2000 characters".into());
+            }
+            if args.changes.chars().count() > 6000 {
+                return Err("jev_review changes are at most 6000 characters".into());
+            }
+            if args.checklist.is_empty() || args.checklist.len() > 20 {
+                return Err("jev_review needs 1–20 checklist items".into());
+            }
+            let mut checklist = Vec::with_capacity(args.checklist.len());
+            for raw in args.checklist {
+                let item = raw.trim().to_owned();
+                if item.is_empty() || item.chars().count() > 500 {
+                    return Err("Each jev_review checklist item is 1–500 characters".into());
+                }
+                checklist.push(item);
+            }
+            let state = json!({
+                "mode": "review",
+                "question": question,
+                "changes": args.changes,
+                "checklist": checklist,
+            });
+            Ok(JevConsultArgs {
+                question,
+                state,
+                options: jev_review_options(),
+            })
+        }
+        other => Err(format!("Unknown Jev consultation mode {other}")),
+    }
+}
+
+/// The advisory envelope every `jev_route`/`jev_review` result carries. Success adds the
+/// recommendation (route) or verdict (review), confidence, probabilities, provider and model;
+/// failure adds only the real error, with no fabricated advice.
+fn jev_consult_result(mode: &str, outcome: Result<crate::jev::ChoiceAnswer, String>) -> Value {
+    match outcome {
+        Ok(answer) => {
+            let probabilities: serde_json::Map<String, Value> = answer
+                .probabilities
+                .iter()
+                .map(|(name, value)| (name.clone(), json!(value)))
+                .collect();
+            let mut result = json!({
+                "ok": true,
+                "advisory": true,
+                "edits": false,
+                "approves": false,
+                "mode": mode,
+                "confidence": answer.confidence,
+                "probabilities": probabilities,
+                "provider": answer.provider,
+                "model": answer.model,
+            });
+            if mode == "review" {
+                result["verdict"] = json!(answer.choice);
+            } else {
+                result["recommendation"] = json!(answer.choice);
+            }
+            result
+        }
+        Err(error) => json!({
+            "ok": false,
+            "advisory": true,
+            "edits": false,
+            "approves": false,
+            "mode": mode,
+            "error": error,
+        }),
+    }
+}
+
 fn set_task_state(store: &Store, task_id: &TaskId, state: TaskState) -> Result<(), String> {
     let mut task = store
         .tasks()
@@ -3870,10 +5029,12 @@ fn local_tool_call(
         )
         .unwrap_or_else(|| Err(format!("Unknown local tool {}", call.function.name)))
     })();
+    let cancelled = cancel.load(Ordering::Acquire);
     let (status, summary) = match (&result, ran) {
-        (Ok(_), _) => ("finished", "Tool completed"),
-        (Err(_), true) => ("finished", "Tool failed"),
-        (Err(_), false) => ("denied", "Tool denied"),
+        (Ok(_), _) => ("completed", "Tool completed"),
+        (Err(_), _) if cancelled => ("cancelled", "Tool cancelled"),
+        (Err(_), true) => ("failed", "Tool failed"),
+        (Err(_), false) => ("failed", "Tool denied"),
     };
     let ended = notice(status, summary);
     emit(TurnEvent::Tool(ended.clone()));
@@ -4102,10 +5263,12 @@ fn plugin_tool_call(
         ran = true;
         crate::plugins::turn::call(supervisor, entry, &final_args)
     })();
+    let cancelled = cancel.load(Ordering::Acquire);
     let (status, summary) = match (&result, ran) {
-        (Ok(_), _) => ("finished", "Tool completed"),
-        (Err(_), true) => ("finished", "Tool failed"),
-        (Err(_), false) => ("denied", "Tool denied"),
+        (Ok(_), _) => ("completed", "Tool completed"),
+        (Err(_), _) if cancelled => ("cancelled", "Tool cancelled"),
+        (Err(_), true) => ("failed", "Tool failed"),
+        (Err(_), false) => ("failed", "Tool denied"),
     };
     let ended = notice(status, summary);
     emit(TurnEvent::Tool(ended.clone()));
@@ -4139,6 +5302,7 @@ fn message_with_id(
         role,
         body,
         model_text: None,
+        reasoning: None,
         // The message's own state starts empty; a view fills it through `ada.chat.context.set`.
         context: serde_json::json!({}),
         evidence: Vec::new(),
@@ -4175,6 +5339,9 @@ pub(crate) struct ChatHost {
     /// The plugin supervisor the shell owns; a turn offers its tools and runs the calls. `None`
     /// when the plugin store could not open, and in the direct callers that pass no supervisor.
     plugins: Option<Arc<crate::plugins::runtime::Supervisor>>,
+    /// Shared per-provider credential facts (rejected state survives across turns and reaches the
+    /// shell snapshot when the host shares the shell's store).
+    credential_store: crate::providers::CredentialStore,
     active: Arc<std::sync::Mutex<std::collections::HashMap<TaskId, ActiveTurn>>>,
 }
 
@@ -4191,6 +5358,7 @@ impl ChatHost {
             questions: Arc::default(),
             refusals: Arc::default(),
             plugins: None,
+            credential_store: crate::providers::CredentialStore::default(),
         }
     }
 
@@ -4201,6 +5369,15 @@ impl ChatHost {
         plugins: Option<Arc<crate::plugins::runtime::Supervisor>>,
     ) -> Self {
         self.plugins = plugins;
+        self
+    }
+
+    /// Shares the shell's credential facts so chat rejections and fixes update the snapshot rows.
+    pub(crate) fn with_credential_store(
+        mut self,
+        credential_store: crate::providers::CredentialStore,
+    ) -> Self {
+        self.credential_store = credential_store;
         self
     }
 
@@ -4222,6 +5399,7 @@ impl ChatHost {
         data: serde_json::Value,
         emit: impl Fn(Option<&'static str>, serde_json::Value) + Send + Sync + 'static,
     ) {
+        let request_id = request_id_from_value(&data).unwrap_or_else(new_request_id);
         if action == APPROVAL_RESOLVE {
             match serde_json::from_value::<ResolvePost>(data) {
                 Ok(post) => {
@@ -4229,7 +5407,11 @@ impl ChatHost {
                 }
                 Err(_) => emit(
                     Some(ERROR),
-                    json!({"taskId":null,"error":ChatError::InvalidPost.to_string()}),
+                    rejection_error_payload(
+                        Value::Null,
+                        &request_id,
+                        ChatError::InvalidPost.to_string(),
+                    ),
                 ),
             }
             return;
@@ -4257,10 +5439,12 @@ impl ChatHost {
                     let spawned = std::thread::Builder::new()
                         .name("ada-chat-patch".into())
                         .spawn(move || {
+                            let _self_write = crate::watch::begin_self_write();
                             let result = (|| {
                                 let store = Store::open(&path).map_err(|error| error.to_string())?;
                                 decide_patch(&store, &approvals, &post)
                             })();
+                            drop(_self_write);
                             match result {
                                 Ok(patch) => {
                                     worker_emit(Some(PATCH), json!({"ok":true,"patch":patch}));
@@ -4279,30 +5463,59 @@ impl ChatHost {
                     if spawned.is_err() {
                         emit(
                             Some(ERROR),
-                            json!({"taskId":task_id,"error":ChatError::Worker.to_string()}),
+                            rejection_error_payload(
+                                json!(task_id),
+                                &request_id,
+                                ChatError::Worker.to_string(),
+                            ),
                         );
                     }
                 }
                 Err(_) => emit(
                     Some(ERROR),
-                    json!({"taskId":null,"error":ChatError::InvalidPost.to_string()}),
+                    rejection_error_payload(
+                        Value::Null,
+                        &request_id,
+                        ChatError::InvalidPost.to_string(),
+                    ),
                 ),
             }
             return;
         }
         if action == QUESTION_ANSWER {
+            let raw_task_id = data.get("taskId").cloned().unwrap_or(Value::Null);
+            let raw_question_id = data
+                .get("questionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .map_or(Value::Null, Value::String);
             match serde_json::from_value::<AnswerPost>(data) {
                 Ok(post) => {
                     let task_id = post.task_id.clone();
+                    let question_id = post.question_id.clone();
                     match self.questions.resolve(post) {
                         // The question left `waiting`: the views take a fresh snapshot.
                         Ok(()) => emit(None, json!(null)),
-                        Err(error) => emit(Some(ERROR), json!({"taskId":task_id,"error":error})),
+                        // The question stays pending and waiting; only the refusal is reported.
+                        Err(error) => emit(
+                            Some(QUESTION_REFUSED),
+                            question_refused_payload(
+                                json!(task_id),
+                                json!(question_id),
+                                &request_id,
+                                error,
+                            ),
+                        ),
                     }
                 }
                 Err(_) => emit(
-                    Some(ERROR),
-                    json!({"taskId":null,"error":ChatError::InvalidPost.to_string()}),
+                    Some(QUESTION_REFUSED),
+                    question_refused_payload(
+                        raw_task_id,
+                        raw_question_id,
+                        &request_id,
+                        ChatError::InvalidPost.to_string(),
+                    ),
                 ),
             }
             return;
@@ -4313,12 +5526,19 @@ impl ChatHost {
                     let task_id = post.task_id.clone();
                     match self.refusals.resolve(post) {
                         Ok(()) => emit(None, json!(null)),
-                        Err(error) => emit(Some(ERROR), json!({"taskId":task_id,"error":error})),
+                        Err(error) => emit(
+                            Some(ERROR),
+                            rejection_error_payload(json!(task_id), &request_id, error),
+                        ),
                     }
                 }
                 Err(_) => emit(
                     Some(ERROR),
-                    json!({"taskId":null,"error":ChatError::InvalidPost.to_string()}),
+                    rejection_error_payload(
+                        Value::Null,
+                        &request_id,
+                        ChatError::InvalidPost.to_string(),
+                    ),
                 ),
             }
             return;
@@ -4341,6 +5561,7 @@ impl ChatHost {
                         text: post.text,
                         display: post.display,
                         attachments: post.attachments,
+                        request_id: Some(request_id.clone()),
                     }),
                 )
             })
@@ -4350,7 +5571,11 @@ impl ChatHost {
             Err(_) => {
                 emit(
                     Some(ERROR),
-                    json!({"taskId":null,"error":ChatError::InvalidPost.to_string()}),
+                    rejection_error_payload(
+                        Value::Null,
+                        &request_id,
+                        ChatError::InvalidPost.to_string(),
+                    ),
                 );
                 return;
             }
@@ -4360,7 +5585,11 @@ impl ChatHost {
             Err(_) => {
                 emit(
                     Some(ERROR),
-                    json!({"taskId":task_id,"error":ChatError::Worker.to_string()}),
+                    rejection_error_payload(
+                        json!(task_id),
+                        &request_id,
+                        ChatError::Worker.to_string(),
+                    ),
                 );
                 return;
             }
@@ -4377,7 +5606,11 @@ impl ChatHost {
                     drop(active);
                     emit(
                         Some(ERROR),
-                        json!({"taskId":task_id,"error":ChatError::AlreadyRunning.to_string()}),
+                        rejection_error_payload(
+                            json!(task_id),
+                            &request_id,
+                            ChatError::AlreadyRunning.to_string(),
+                        ),
                     );
                     return;
                 }
@@ -4386,20 +5619,30 @@ impl ChatHost {
             PostAction::Send(follow_up) => {
                 // A message written while the turn runs is not a second turn: it waits for the model
                 // (`steer`) or for the end of the turn (`queue`), as the legacy `sendMessage` does.
+                // The push happens under the registry lock so a turn abandoning its queue cannot
+                // remove the active entry between the lookup and the push and lose this follow-up.
                 if let Some(follow_ups) = active.get(&task_id).map(|turn| turn.follow_ups.clone()) {
-                    drop(active);
-                    match queued_follow_up(
+                    let queued = queued_follow_up(
                         &follow_up.text,
                         follow_up.display.as_deref(),
                         &follow_up.attachments,
-                    ) {
-                        Ok(follow_up) => follow_ups.push(follow_up),
-                        Err(error) => emit(
-                            Some(ERROR),
-                            json!({"taskId":task_id,"error":error.to_string()}),
-                        ),
+                        request_id.clone(),
+                    );
+                    match queued {
+                        Ok(follow_up) => {
+                            follow_ups.push(follow_up);
+                            drop(active);
+                            return;
+                        }
+                        Err(error) => {
+                            drop(active);
+                            emit(
+                                Some(ERROR),
+                                rejection_error_payload(json!(task_id), &request_id, error.to_string()),
+                            );
+                            return;
+                        }
                     }
-                    return;
                 }
                 Some(follow_up)
             }
@@ -4423,7 +5666,10 @@ impl ChatHost {
         // The turn's worker starts what it must (a plugin handshake) and closes nothing: the shell
         // keeps the supervisor and stops its processes when the app quits.
         let plugins = self.plugins.clone();
+        let credential_store = self.credential_store.clone();
         let worker_id = task_id.clone();
+        let worker_request_id = request_id.clone();
+        let worker_follow_ups = follow_ups.clone();
         let emit = Arc::new(emit);
         let worker_emit = emit.clone();
         let spawned = std::thread::Builder::new()
@@ -4441,39 +5687,135 @@ impl ChatHost {
                 let (ring, store) = match opened {
                     Ok(pair) => pair,
                     Err(error) => {
+                        let turn_id = uuid::Uuid::new_v4().to_string();
+                        let abandoned =
+                            abandon_turn(&registry, &worker_id, &worker_follow_ups);
                         worker_emit(
                             Some(ERROR),
-                            json!({"taskId":worker_id,"error":error.to_string()}),
+                            terminal_error_payload(
+                                &worker_id,
+                                &turn_id,
+                                &worker_request_id,
+                                &error,
+                                &abandoned,
+                                None,
+                            ),
                         );
                         worker_emit(None, json!(null));
-                        if let Ok(mut active) = registry.lock() {
-                            active.remove(&worker_id);
-                        }
                         return;
                     }
                 };
+                let mut last_turn_id = String::new();
+                let mut last_request_id = String::new();
+                let mut continuation_request_id = Some(worker_request_id);
                 let result = (|| -> Result<(TurnOutcome, bool), ChatError> {
                     loop {
+                        let _self_write = crate::watch::begin_self_write();
+                        let turn_id = uuid::Uuid::new_v4().to_string();
+                        last_turn_id = turn_id.clone();
+                        let request_id = match &current {
+                            Some(next) => next.request_id.clone(),
+                            None => continuation_request_id.take(),
+                        }
+                        .unwrap_or_else(new_request_id);
+                        last_request_id = request_id.clone();
+                        let mut activity_last: Option<String> = None;
                         let mut control = TurnControl {
                             cancel: cancel.clone(),
                             approvals: Some(&approvals),
                             questions: Some(&questions),
                             refusals: Some(&refusals),
-                            follow_ups: Some(follow_ups.as_ref()),
+                            follow_ups: Some(worker_follow_ups.as_ref()),
+                            turn_id: Some(turn_id.clone()),
                             plugins: plugins.as_deref(),
-                            key_sources: None,
+                            key_sources: Some(
+                                KeySources::live().with_credential_store(credential_store.clone()),
+                            ),
                             cli_route: None,
                             on_event: &mut |event| match event {
-                                TurnEvent::Model(ChatEvent::Delta { text }) => worker_emit(
-                                    Some(DELTA),
-                                    json!({"taskId":worker_id,"text":text}),
+                                TurnEvent::Model(ChatEvent::Delta { text }) => {
+                                    emit_activity(
+                                        &mut activity_last,
+                                        &worker_emit.as_ref(),
+                                        worker_id.as_str(),
+                                        turn_id.as_str(),
+                                        "streamingText",
+                                        None,
+                                        None,
+                                    );
+                                    worker_emit(
+                                        Some(DELTA),
+                                        json!({"taskId":worker_id,"turnId":turn_id,"requestId":request_id.as_str(),"text":text}),
+                                    );
+                                }
+                                TurnEvent::Model(ChatEvent::ReasoningDelta { text }) => {
+                                    emit_activity(
+                                        &mut activity_last,
+                                        &worker_emit.as_ref(),
+                                        worker_id.as_str(),
+                                        turn_id.as_str(),
+                                        "streamingReasoning",
+                                        None,
+                                        None,
+                                    );
+                                    worker_emit(
+                                        Some(REASONING),
+                                        json!({"taskId":worker_id,"turnId":turn_id,"requestId":request_id.as_str(),"text":text}),
+                                    );
+                                }
+                                TurnEvent::Activity {
+                                    phase,
+                                    tool,
+                                    tool_call_id,
+                                } => emit_activity(
+                                    &mut activity_last,
+                                    &worker_emit.as_ref(),
+                                    worker_id.as_str(),
+                                    turn_id.as_str(),
+                                    phase,
+                                    tool.as_deref(),
+                                    tool_call_id.as_deref(),
                                 ),
                                 TurnEvent::Tool(event) => {
+                                    if event.status == "started" {
+                                        emit_activity(
+                                            &mut activity_last,
+                                            &worker_emit.as_ref(),
+                                            worker_id.as_str(),
+                                            turn_id.as_str(),
+                                            "runningTool",
+                                            Some(event.tool.as_str()),
+                                            Some(event.call_id.as_str()),
+                                        );
+                                    } else {
+                                        emit_activity(
+                                            &mut activity_last,
+                                            &worker_emit.as_ref(),
+                                            worker_id.as_str(),
+                                            turn_id.as_str(),
+                                            "requesting",
+                                            None,
+                                            None,
+                                        );
+                                    }
+                                    let call_id = event.call_id.clone();
                                     let mut data = json!(event);
                                     data["taskId"] = json!(worker_id);
+                                    data["turnId"] = json!(turn_id);
+                                    data["requestId"] = json!(request_id.as_str());
+                                    data["tool_call_id"] = json!(call_id);
                                     worker_emit(Some(TOOL), data);
                                 }
                                 TurnEvent::Approval(request) => {
+                                    emit_activity(
+                                        &mut activity_last,
+                                        &worker_emit.as_ref(),
+                                        worker_id.as_str(),
+                                        turn_id.as_str(),
+                                        "awaitingApproval",
+                                        Some(request.tool.as_str()),
+                                        Some(request.call_id.as_str()),
+                                    );
                                     // The legacy also raised the question notification for an
                                     // approval that waits (`core.ts:207-209`).
                                     crate::notify::approval(&store, &request.tool);
@@ -4498,18 +5840,53 @@ impl ChatHost {
                                 } => {
                                     let mut started = json!({
                                         "taskId": task_id,
+                                        "turnId": turn_id,
+                                        "requestId": request_id.as_str(),
                                         "messageId": message_id,
+                                        "compacting": false,
                                     });
                                     if let Some(max) = max_context_tokens {
                                         started["maxContextTokens"] = json!(max);
                                     }
                                     worker_emit(Some(STARTED), started);
                                 }
+                                TurnEvent::Usage {
+                                    context_tokens,
+                                    max_context_tokens,
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_tokens,
+                                    cost_usd,
+                                    cost_known,
+                                    compacting,
+                                } => {
+                                    let mut usage = json!({
+                                        "taskId": worker_id,
+                                        "turnId": turn_id,
+                                        "requestId": request_id.as_str(),
+                                        "inputTokens": input_tokens,
+                                        "outputTokens": output_tokens,
+                                        "cacheTokens": cache_tokens,
+                                        "costUsd": cost_usd,
+                                        "costKnown": cost_known,
+                                        "compacting": compacting,
+                                    });
+                                    if let Some(context) = context_tokens {
+                                        usage["contextTokens"] = json!(context);
+                                    }
+                                    if let Some(max) = max_context_tokens {
+                                        usage["maxContextTokens"] = json!(max);
+                                    }
+                                    worker_emit(Some(USAGE), usage);
+                                }
                                 TurnEvent::Patch(patch) => {
                                     worker_emit(Some(PATCH), json!({"patch": patch}))
                                 }
                                 TurnEvent::AssistantStep { task_id } => {
-                                    worker_emit(Some(STEP), json!({"taskId": task_id}))
+                                    worker_emit(
+                                        Some(STEP),
+                                        json!({"taskId": task_id, "turnId": turn_id, "requestId": request_id.as_str()}),
+                                    )
                                 }
                                 _ => (),
                             },
@@ -4537,13 +5914,14 @@ impl ChatHost {
                                 },
                             )?,
                         };
-                        // A message written while the turn ran opens the next one (legacy
-                        // `runner.ts:1266`, `live.inbox` and `live.queued` alike).
-                        if let Some(next) = follow_ups.take() {
-                            current = Some(next);
-                            continue;
-                        }
-                        // An active goal is audited and may open another turn; a recap only
+                        let mut done = json!(outcome);
+                        done["turnId"] = json!(turn_id);
+                        done["requestId"] = json!(request_id.as_str());
+                        done["outcome"] = json!("completed");
+                        worker_emit(Some(DONE), done);
+                        worker_emit(None, json!(null));
+                        // An active goal counts and audits every ended turn, whether a queued
+                        // message opens the next one or the audit itself continues; a recap only
                         // closes a turn that is not driving a goal (`runner.ts:1382`).
                         let settings = crate::usage::stored_settings(&store).unwrap_or_default();
                         let active_goal = store
@@ -4555,18 +5933,36 @@ impl ChatHost {
                             .is_some_and(|goal| {
                                 goal.status == ada_domain::TaskGoalStatus::Active
                             });
-                        if active_goal {
-                            if let Ok(Some(prompt)) = goal::after_turn(
+                        let audit_prompt = if active_goal {
+                            let audit_prompt = goal::after_turn(
                                 &store,
                                 ring.as_ref(),
                                 &worker_id,
                                 &settings,
                                 cancel.clone(),
-                            ) {
+                                goal::TurnEnd::Completed,
+                            )
+                            .ok()
+                            .flatten();
+                            // Counters were just written: refresh the GoalCard snapshot now.
+                            worker_emit(None, json!(null));
+                            audit_prompt
+                        } else {
+                            None
+                        };
+                        // A message written while the turn ran opens the next one (legacy
+                        // `runner.ts:1266`, `live.inbox` and `live.queued` alike).
+                        if let Some(next) = worker_follow_ups.take() {
+                            current = Some(next);
+                            continue;
+                        }
+                        if active_goal {
+                            if let Some(prompt) = audit_prompt {
                                 current = Some(FollowUp {
                                     text: prompt,
                                     display: None,
                                     attachments: Vec::new(),
+                                    request_id: None,
                                 });
                                 continue;
                             }
@@ -4576,9 +5972,7 @@ impl ChatHost {
                     }
                 })();
                 match result {
-                    Ok((outcome, recap)) => {
-                        worker_emit(Some(DONE), json!(outcome));
-                        worker_emit(None, json!(null));
+                    Ok((_outcome, recap)) => {
                         if let Ok(mut active) = registry.lock() {
                             active.remove(&worker_id);
                         }
@@ -4588,25 +5982,91 @@ impl ChatHost {
                         return;
                     }
                     Err(error) => {
-                        let mut payload = json!({"taskId":worker_id,"error":error.to_string()});
-                        if let Some(code) = error.code() {
-                            payload["code"] = json!(code);
+                        // The failed or cancelled turn already persisted its tokens, cost,
+                        // result and state; count it and record the skipped audit outcome before
+                        // the terminal error reaches the view. Never opens a continuation turn.
+                        let settings = crate::usage::stored_settings(&store).unwrap_or_default();
+                        let end = if matches!(
+                            &error,
+                            ChatError::Provider(ada_llm::chat::ChatError::Cancelled)
+                        ) {
+                            goal::TurnEnd::Cancelled
+                        } else {
+                            goal::TurnEnd::Failed
+                        };
+                        let goal_active = store
+                            .tasks()
+                            .get(&worker_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|task| task.goal)
+                            .is_some_and(|goal| {
+                                goal.status == ada_domain::TaskGoalStatus::Active
+                            });
+                        let _ = goal::after_turn(
+                            &store,
+                            ring.as_ref(),
+                            &worker_id,
+                            &settings,
+                            cancel.clone(),
+                            end,
+                        );
+                        if goal_active {
+                            // Counters were just written: refresh the GoalCard snapshot now.
+                            worker_emit(None, json!(null));
                         }
-                        worker_emit(Some(ERROR), payload);
+                        // Abandon queued follow-ups without starting them: remove the active
+                        // turn and drain its queue under the registry lock so a follow-up
+                        // accepted while the turn was active is reported, while one accepted
+                        // after removal starts a new turn with its own requestId.
+                        let abandoned =
+                            abandon_turn(&registry, &worker_id, &worker_follow_ups);
+                        // The persisted terminal event for this turn carries its exact usage and
+                        // cost state; an error before any turn event has no persisted usage.
+                        let persisted = store
+                            .events()
+                            .list_for_task(&worker_id)
+                            .ok()
+                            .and_then(|events| {
+                                events.into_iter().rev().find(|event| {
+                                    (event.kind == "chat.turn"
+                                        || event.kind == "chat.error")
+                                        && event
+                                            .payload
+                                            .get("turnId")
+                                            .and_then(Value::as_str)
+                                            == Some(last_turn_id.as_str())
+                                })
+                            })
+                            .map(|event| event.payload);
+                        worker_emit(
+                            Some(ERROR),
+                            terminal_error_payload(
+                                &worker_id,
+                                &last_turn_id,
+                                &last_request_id,
+                                &error,
+                                &abandoned,
+                                persisted.as_ref(),
+                            ),
+                        );
                     }
                 }
                 worker_emit(None, json!(null));
-                if let Ok(mut active) = registry.lock() {
-                    active.remove(&worker_id);
-                }
             });
         if spawned.is_err() {
-            if let Ok(mut active) = self.active.lock() {
-                active.remove(&task_id);
-            }
+            let abandoned = abandon_turn(&self.active, &task_id, &follow_ups);
+            let turn_id = uuid::Uuid::new_v4().to_string();
             emit(
                 Some(ERROR),
-                json!({"taskId":task_id,"error":ChatError::Worker.to_string()}),
+                terminal_error_payload(
+                    &task_id,
+                    &turn_id,
+                    &request_id,
+                    &ChatError::Worker,
+                    &abandoned,
+                    None,
+                ),
             );
         }
     }
@@ -4655,6 +6115,7 @@ pub(crate) fn clear_task_permissions(approvals: &ApprovalBroker, data: &Value) -
     reply["clearedCount"] = json!(cleared_count);
     reply
 }
+
 
 
 

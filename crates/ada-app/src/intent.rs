@@ -31,7 +31,11 @@
 //! `{"specMarkdown","adrTitle","adrDecision","adrMarkdown","tasks":[…]}` and writes
 //! `<project>/docs/spec.md` and the next `<project>/docs/adr/NNNN-<slug>.md`. An existing
 //! `docs/spec.md` is never replaced unless `overwrite:true`; then the answer is the error
-//! `{ code: "exists", specPath }`. Event:
+//! `{ code: "exists", specPath }`. Local reasoning models are tolerated: an empty
+//! `message.content` accepts a valid five-key answer from `reasoning_content`, `reasoning` or
+//! `thinking`, else one retry disables reasoning on local endpoints and doubles the budget when
+//! `finish_reason` is `length`. Empty content (with `finish_reason`) and invalid JSON stay distinct
+//! errors. Event:
 //! `{ requestId, ok: true, specPath, adrPath, specAbsolute, adrAbsolute, tasks, overwritten }`
 //! or `{ requestId, error, code?, specPath? }`. Validation or model failures write nothing.
 //!
@@ -68,6 +72,12 @@ pub const REFINE_TIMEOUT: Duration = Duration::from_secs(120);
 const REFINE_INPUT_MAX: usize = 32_768;
 /// How long the Spec/ADR generation may take.
 pub const SPEC_TIMEOUT: Duration = Duration::from_secs(180);
+/// The initial completion budget for one Spec/ADR answer.
+pub const SPEC_MAX_TOKENS: u32 = 6000;
+/// The highest completion budget the single retry may send when `finish_reason` is `length`.
+pub const SPEC_RETRY_MAX_TOKENS_CAP: u32 = 12_000;
+/// Alternate fields local reasoning models may place the answer in.
+const SPEC_REASONING_FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "thinking"];
 /// The most bytes a generated `docs/spec.md` may have.
 pub const SPEC_MAX: usize = 100 * 1024;
 /// The most bytes a generated ADR may have.
@@ -1105,16 +1115,128 @@ fn validate_spec_answer(value: &Value) -> Result<SpecAnswer, String> {
     Ok(SpecAnswer { spec_markdown, adr_title, adr_markdown, tasks })
 }
 
-fn spec_settings(settings: &Value, project: &Project) -> Value {
+enum SpecAnswerOutcome {
+    Answer(SpecAnswer),
+    Unusable {
+        error: String,
+        finish_reason: Option<String>,
+    },
+}
+
+fn spec_answer_from_text(text: &str) -> Result<SpecAnswer, String> {
+    let answer_json = extract_json_object(text)?;
+    validate_spec_answer(&answer_json)
+}
+
+/// Reads one non-streaming answer: `message.content` first, then the alternate reasoning fields
+/// local reasoning models use, accepting an alternate only when it parses and validates as the
+/// five-key Spec answer. Empty content reports the received `finish_reason`.
+fn evaluate_spec_reply(text: &str) -> Result<SpecAnswerOutcome, String> {
+    let parsed: Value = serde_json::from_str(text)
+        .map_err(|_| "The model returned invalid JSON.".to_owned())?;
+    let choice = &parsed["choices"][0];
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let message = &choice["message"];
+    let content = message
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|content| !content.is_empty());
+    if let Some(content) = content {
+        return Ok(match spec_answer_from_text(content) {
+            Ok(answer) => SpecAnswerOutcome::Answer(answer),
+            Err(error) => SpecAnswerOutcome::Unusable { error, finish_reason },
+        });
+    }
+    for field in SPEC_REASONING_FIELDS {
+        let candidate = message
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|candidate| !candidate.is_empty());
+        if let Some(candidate) = candidate
+            && let Ok(answer) = spec_answer_from_text(candidate)
+        {
+            return Ok(SpecAnswerOutcome::Answer(answer));
+        }
+    }
+    let named = finish_reason.as_deref().unwrap_or("unknown");
+    Ok(SpecAnswerOutcome::Unusable {
+        error: format!("The model returned an empty spec (finish_reason: {named})."),
+        finish_reason,
+    })
+}
+
+/// One Spec/ADR request body. `disable_reasoning` adds only switches documented for local
+/// OpenAI-compatible `/chat/completions` servers: `reasoning_effort: "none"` (Ollama and recent
+/// llama.cpp/vLLM) and `chat_template_kwargs.enable_thinking: false` (llama.cpp/vLLM/SGLang
+/// templates). Ollama's `think` field is not sent because `/v1/chat/completions` ignores it.
+fn spec_body(
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    disable_reasoning: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "temperature": 0.2,
+        "max_tokens": max_tokens,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    });
+    if disable_reasoning
+        && let Some(object) = body.as_object_mut()
+    {
+        object.insert("reasoning_effort".into(), json!("none"));
+        object.insert(
+            "chat_template_kwargs".into(),
+            json!({ "enable_thinking": false }),
+        );
+    }
+    body
+}
+
+fn post_spec_request(
+    url: &str,
+    key: Option<&str>,
+    body: &Value,
+    provider_label: &str,
+    post: &mut dyn FnMut(&RefineRequest<'_>) -> Result<(u16, String), String>,
+) -> Result<SpecAnswerOutcome, SpecFailure> {
+    let (status, text) = post(&RefineRequest { url, key, body })
+        .map_err(|error| SpecFailure::new(format!("Could not reach {url}: {error}")))?;
+    if !(200..300).contains(&status) {
+        let detail: String = text.chars().take(240).collect();
+        return Err(SpecFailure::new(format!(
+            "{provider_label} answered {status}: {detail}"
+        )));
+    }
+    evaluate_spec_reply(&text).map_err(SpecFailure::new)
+}
+
+fn spec_settings(
+    settings: &Value,
+    project: &Project,
+    catalog: Option<&crate::models::ModelCatalog>,
+) -> Value {
     let mut effective = settings.clone();
-    let provider = project.provider.as_str().trim();
+    let empty = crate::models::ModelCatalog::default();
+    let pair = crate::pair::effective_project_pair(
+        project.provider.as_str(),
+        &project.model,
+        catalog.unwrap_or(&empty),
+    );
+    let provider = pair.provider.trim();
     if !provider.is_empty() && crate::providers::resolve(settings, provider).is_some() {
         if let Some(object) = effective.as_object_mut() {
             object.insert("provider".into(), json!(provider));
-            let model = project.model.trim();
-            if !model.is_empty() {
-                object.insert("model".into(), json!(model));
-            }
+            object.insert("model".into(), json!(pair.model));
         }
     }
     effective
@@ -1288,7 +1410,7 @@ fn generate_spec_core(
         .iter()
         .find(|(code, _)| *code == language)
         .map_or("English", |(_, label)| *label);
-    let target = spec_settings(settings, project);
+    let target = spec_settings(settings, project, catalog);
     let provider = target.get("provider").and_then(Value::as_str).unwrap_or("");
     let info = crate::providers::resolve(&target, provider)
         .ok_or_else(|| SpecFailure::new(format!("Unknown provider {provider}.")))?;
@@ -1320,31 +1442,28 @@ fn generate_spec_core(
         crate::prompt_env::env_example(task_env.shell_kind()),
         task_env.environment_block()
     );
-    let body = json!({
-        "model": model,
-        "temperature": 0.2,
-        "max_tokens": 6000,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": format!("Project: {}\nBrief:\n{brief}", project.name) },
-        ],
-    });
     let url = format!("{}/chat/completions", info.base_url);
-    let (status, text) = post(&RefineRequest { url: &url, key: key.as_deref(), body: &body })
-        .map_err(|error| SpecFailure::new(format!("Could not reach {url}: {error}")))?;
-    if !(200..300).contains(&status) {
-        let detail: String = text.chars().take(240).collect();
-        return Err(SpecFailure::new(format!("{} answered {status}: {detail}", info.label)));
-    }
-    let parsed: Value = serde_json::from_str(&text)
-        .map_err(|_| SpecFailure::new("The model returned invalid JSON."))?;
-    let content = parsed["choices"][0]["message"]["content"]
-        .as_str()
-        .map(str::trim)
-        .filter(|content| !content.is_empty())
-        .ok_or_else(|| SpecFailure::new("The model returned an empty spec."))?;
-    let answer_json = extract_json_object(content).map_err(SpecFailure::new)?;
-    let answer = validate_spec_answer(&answer_json).map_err(SpecFailure::new)?;
+    let user = format!("Project: {}\nBrief:\n{brief}", project.name);
+    let local_endpoint = crate::assets::is_local_endpoint(&info.base_url);
+    let first_body = spec_body(model, &system, &user, SPEC_MAX_TOKENS, false);
+    let first = post_spec_request(&url, key.as_deref(), &first_body, &info.label, post)?;
+    let answer = match first {
+        SpecAnswerOutcome::Answer(answer) => answer,
+        SpecAnswerOutcome::Unusable { finish_reason, .. } => {
+            let retry_max_tokens = if finish_reason.as_deref() == Some("length") {
+                SPEC_MAX_TOKENS
+                    .saturating_mul(2)
+                    .min(SPEC_RETRY_MAX_TOKENS_CAP)
+            } else {
+                SPEC_MAX_TOKENS
+            };
+            let retry_body = spec_body(model, &system, &user, retry_max_tokens, local_endpoint);
+            match post_spec_request(&url, key.as_deref(), &retry_body, &info.label, post)? {
+                SpecAnswerOutcome::Answer(answer) => answer,
+                SpecAnswerOutcome::Unusable { error, .. } => return Err(SpecFailure::new(error)),
+            }
+        }
+    };
     let adr_dir = docs.join("adr");
     std::fs::create_dir_all(&adr_dir)
         .map_err(|error| SpecFailure::new(format!("Cannot create {}: {error}", adr_dir.display())))?;
@@ -1629,7 +1748,19 @@ pub fn auto_spec_with(
         catalog.as_ref(),
         post,
     );
-    auto_spec_event(job, store, &reply)
+    let event = auto_spec_event(job, store, &reply);
+    let ok = reply.get("ok").and_then(Value::as_bool) == Some(true);
+    let already_present = reply.get("code").and_then(Value::as_str) == Some("exists");
+    if ok || already_present {
+        if let (Some(store), Some(task_id)) = (store, job.task_id.as_deref()) {
+            let folder = job.project.folder.trim();
+            if !folder.is_empty() {
+                let _ =
+                    crate::task_plan::seed_after_auto_spec(store, task_id, Path::new(folder));
+            }
+        }
+    }
+    event
 }
 
 /// Records an automatic generation failure (for example when the worker thread cannot start) and

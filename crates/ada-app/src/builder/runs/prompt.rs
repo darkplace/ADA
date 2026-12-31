@@ -204,6 +204,14 @@ pub fn build_prompt(
         }
         Recipe::Game2d => {
             prompt.push_str("- level.json and its assets exist inside the workspace.\n");
+            if env.runtime.game_assets.local_ready() {
+                prompt.push_str(
+                    "- Any local asset output stays inside the workspace under `media/generated/` \
+                     with provenance sidecars under `.ada/media/`; `.blend` export or conversion \
+                     goes through the sandboxed Sculta flow with the detected Blender, and Craft \
+                     `generateAssets` is a paid/cloud path, never local.\n",
+                );
+            }
         }
         Recipe::Api => {
             prompt.push_str("- The service source files and manifests exist inside the workspace.\n");

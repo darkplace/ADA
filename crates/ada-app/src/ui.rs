@@ -310,6 +310,8 @@ pub(crate) struct Shell {
     /// Coalesces `runtime_env`/detection refreshes requested by startup, install/verify success,
     /// recheck and post-install follow-ups (one probe worker at a time, one pending follow-up).
     detection_refresh: crate::detection::RefreshGate,
+    /// Coalesces bounded Blender presence probes (one worker at a time, one pending follow-up).
+    blender_probe: crate::detection::RefreshGate,
     /// The plugin supervisor (phase P4): one MCP process per enabled plugin, its tools offered in
     /// every turn. `None` when `<dataDir>/plugins` could not be opened. Closed when the app quits.
     plugins: Option<Arc<crate::plugins::runtime::Supervisor>>,
@@ -476,7 +478,8 @@ impl Shell {
         let (host, events) = NshHost::start(
             initial_snapshot,
             crate::chat::ChatHost::new(data.database_path.clone(), data.providers.worker_keyring())
-                .with_plugins(plugins.clone()),
+                .with_plugins(plugins.clone())
+                .with_credential_store(data.providers.credential_store()),
             SCREEN_IDS[1],
         );
         let (nsh, events, failure) = match host {
@@ -536,6 +539,7 @@ impl Shell {
             media_imports: crate::builder::media::Importer::new(),
             backends: crate::builder::backend::Backends::new(),
             detection_refresh: crate::detection::RefreshGate::default(),
+            blender_probe: crate::detection::RefreshGate::default(),
             plugins,
             servers,
             vnc,
@@ -687,13 +691,16 @@ impl Shell {
             Event::ProviderModels => {
                 self.data.model_catalog =
                     crate::models::ModelCatalog::load(&self.data.data_dir);
-                self.revision += 1;
+                self.data.providers.refresh_presence_for(&self.data.settings);
+                self.data.providers.selected = crate::pair::effective_selection_pair(
+                    &self.data.providers.selected,
+                    &self.data.model_catalog,
+                );
                 self.send_snapshot();
                 self.refresh_cli_sessions();
             }
             Event::CliSessions(sessions) => {
                 self.data.providers.apply_cli_sessions(sessions);
-                self.revision += 1;
                 self.send_snapshot();
             }
             Event::Dock(shown, open) => {
@@ -752,7 +759,9 @@ impl Shell {
                 };
                 if let Some(host) = &self.nsh {
                     match reply {
-                        Ok(value) => host.send(crate::quality::EVENT, value),
+                        Ok(value) => {
+                            host.send(crate::quality::EVENT, value);
+                        }
                         Err(error) => {
                             eprintln!("ADA: quality.metrics rejected: {error}");
                             host.send(
@@ -908,6 +917,7 @@ impl Shell {
                         data_dir: self.data.data_dir.clone(),
                         projects: self.data.projects.clone(),
                         model_catalog: self.data.model_catalog.clone(),
+                        credential_store: self.data.providers.credential_store(),
                     },
                     std::sync::Arc::new(move |name, data| {
                         let _ = events.unbounded_send(Event::Chat { name, data });
@@ -1009,7 +1019,32 @@ impl Shell {
                 if name == crate::health::PROVIDER_MODELS {
                     self.data.model_catalog =
                         crate::models::ModelCatalog::load(&self.data.data_dir);
-                    self.revision += 1;
+                    if let Some(provider) = data
+                        .get("providerId")
+                        .or_else(|| data.get("provider"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|provider| !provider.is_empty())
+                    {
+                        let source = data
+                            .get("credentialSource")
+                            .and_then(Value::as_str)
+                            .and_then(crate::providers::CredentialSource::parse)
+                            .unwrap_or(crate::providers::CredentialSource::None);
+                        let state = data
+                            .get("credentialState")
+                            .and_then(Value::as_str)
+                            .and_then(crate::providers::CredentialState::parse)
+                            .unwrap_or(crate::providers::CredentialState::Missing);
+                        self.data
+                            .providers
+                            .apply_probe_state(&self.data.settings, provider, source, state);
+                    }
+                    self.data.providers.refresh_presence_for(&self.data.settings);
+                    self.data.providers.selected = crate::pair::effective_selection_pair(
+                        &self.data.providers.selected,
+                        &self.data.model_catalog,
+                    );
                     self.send_snapshot();
                     self.refresh_cli_sessions();
                 }
@@ -1029,7 +1064,6 @@ impl Shell {
                         }
                     }
                     if updated {
-                        self.revision += 1;
                         self.send_snapshot();
                     }
                 }
@@ -1064,8 +1098,29 @@ impl Shell {
                         self.check_integration(&json!({"id": "zword"}));
                     }
                 }
+                let game_assets_changed = if name == crate::sculta::STATUS {
+                    let previous = crate::runtime_env::current_game_assets();
+                    let next = crate::runtime_env::set_game_assets_sculta(
+                        crate::sculta::game_asset_detection(&data),
+                    );
+                    self.probe_blender_detection();
+                    next != previous
+                } else {
+                    false
+                };
+                let credential_changed =
+                    matches!(name, crate::chat::ERROR | crate::health::SPECIALIST_AUTH);
                 if let Some(host) = &self.nsh {
                     host.send(name, data);
+                }
+                if game_assets_changed {
+                    self.send_snapshot();
+                }
+                if credential_changed {
+                    if name == crate::health::SPECIALIST_AUTH {
+                        self.data.providers.refresh_presence_for(&self.data.settings);
+                    }
+                    self.send_snapshot();
                 }
                 if spec_event {
                     // Automatic and manual Spec events refresh `project.spec` (present/paths,
@@ -1076,7 +1131,6 @@ impl Shell {
                     && let Some(task_id) = plan_task_id
                     && self.open_task_id.as_deref() == Some(task_id.as_str())
                 {
-                    self.revision += 1;
                     self.send_snapshot();
                 }
             }
@@ -1128,17 +1182,14 @@ impl Shell {
             Event::Game { action, data } => {
                 let Some(host) = &self.nsh else { return };
                 if self.game.handle(&self.data.projects, action, data, host.events.clone()) {
-                    self.revision += 1;
                     self.send_snapshot();
                 }
             }
             Event::GameFinished { project_id, result } => {
                 self.game.finish(project_id, result);
-                self.revision += 1;
                 self.send_snapshot();
             }
             Event::EngineLifecycle => {
-                self.revision += 1;
                 self.send_snapshot();
             }
             Event::Generate { action, data } => {
@@ -1286,7 +1337,9 @@ impl Shell {
                     let events = host.events.clone();
                     if name == crate::quota::PROBE {
                         let started = self.probes.start_quotas(
+                            self.data.effective_settings(),
                             self.data.providers.worker_keyring(),
+                            self.data.providers.credential_store(),
                             move |data| {
                                 let _ = events
                                     .unbounded_send(Event::ProbeReply { name, data });
@@ -1308,7 +1361,9 @@ impl Shell {
                         self.probes.start(
                             name,
                             self.data.providers.selected.provider.clone(),
+                            self.data.effective_settings(),
                             self.data.providers.worker_keyring(),
+                            self.data.providers.credential_store(),
                             ledger,
                             move |data| {
                                 let _ = events.unbounded_send(Event::ProbeReply { name, data });
@@ -1329,7 +1384,6 @@ impl Shell {
             }
             Event::Docker(status) => {
                 self.data.docker = Some(status);
-                self.revision += 1;
                 self.send_snapshot();
             }
             Event::Detection(detection) => {
@@ -1363,7 +1417,6 @@ impl Shell {
                     self.data.backend = Some(status);
                 }
                 self.data.detection = Some(detection);
-                self.revision += 1;
                 self.send_snapshot();
             }
             Event::DetectionRefresh { action, data } => {
@@ -1376,6 +1429,14 @@ impl Shell {
                     ),
                 );
                 self.request_detection_refresh();
+            }
+            Event::GameAssetsRefresh => self.refresh_game_assets(),
+            Event::GameAssetsBlender(blender) => {
+                let previous = crate::runtime_env::current_game_assets();
+                let next = crate::runtime_env::set_game_assets_blender(blender);
+                if next != previous {
+                    self.send_snapshot();
+                }
             }
             Event::BackendCommand { action, data } => self.backend_command(action, &data),
             Event::Backend(status) => {
@@ -1393,7 +1454,6 @@ impl Shell {
                 if saved {
                     self.refresh();
                 } else {
-                    self.revision += 1;
                     self.send_snapshot();
                 }
             }
@@ -1489,7 +1549,6 @@ impl Shell {
                     );
                 }
                 self.data.integrations.insert(id.as_str().to_owned(), check);
-                self.revision += 1;
                 self.send_snapshot();
             }
             Event::IntegrationActionResult(reply) => {
@@ -1728,6 +1787,7 @@ impl Shell {
             .name("ada-detection-refresh".into())
             .spawn(move || loop {
                 let _ = crate::runtime_env::refresh();
+                let _ = events.unbounded_send(Event::GameAssetsRefresh);
                 let detection = crate::detection::probe(&store);
                 let _ = events.unbounded_send(Event::Detection(detection));
                 if !gate.finish_pass() {
@@ -1740,6 +1800,51 @@ impl Shell {
         }
     }
 
+    /// Refreshes local game-asset detection through the native Sculta status source (which owns
+    /// its resolver, sandboxed handshake and status cache/refresh policy). The resulting
+    /// `sculta.status` event updates the snapshot and triggers a bounded Blender probe.
+    fn refresh_game_assets(&self) {
+        let Some(host) = &self.nsh else { return };
+        let events = host.events.clone();
+        let emit: crate::sculta::Emit = Arc::new(move |name, data| {
+            let _ = events.unbounded_send(Event::Chat { name, data });
+        });
+        self.sculta.handle(
+            &self.data.projects,
+            &self.data.effective_settings(),
+            &self.data.data_dir,
+            crate::sculta::STATUS,
+            Value::Null,
+            &emit,
+        );
+    }
+
+    /// Coalesced bounded Blender probe on a worker thread; publishes the per-field result through
+    /// `Event::GameAssetsBlender` without spawning on the render/snapshot path.
+    fn probe_blender_detection(&self) {
+        if !self.blender_probe.request() {
+            return;
+        }
+        let Some(host) = &self.nsh else {
+            self.blender_probe.abort();
+            return;
+        };
+        let events = host.events.clone();
+        let gate = self.blender_probe.clone();
+        let spawned = std::thread::Builder::new()
+            .name("ada-blender-probe".into())
+            .spawn(move || loop {
+                let blender = crate::runtime_env::detect_blender_on_host();
+                let _ = events.unbounded_send(Event::GameAssetsBlender(blender));
+                if !gate.finish_pass() {
+                    break;
+                }
+            });
+        if spawned.is_err() {
+            self.blender_probe.abort();
+        }
+    }
+
     /// The context wave-4 and health worker commands need, read on the shell thread.
     fn wave4_ctx(&self) -> crate::wave4::Ctx {
         crate::wave4::Ctx {
@@ -1749,6 +1854,7 @@ impl Shell {
             data_dir: self.data.data_dir.clone(),
             projects: self.data.projects.clone(),
             model_catalog: self.data.model_catalog.clone(),
+            credential_store: self.data.providers.credential_store(),
         }
     }
 
@@ -2107,12 +2213,14 @@ impl Shell {
     /// rows the views have. Provider failures also send a snapshot with current keyring status.
     fn mutate(&mut self, action: &'static str, data: serde_json::Value) {
         if action == crate::message_context::COMMAND {
+            crate::watch::mark_self_write();
             let reply = crate::message_context::save(self.data.store.as_ref(), data);
             if let Some(host) = &self.nsh {
                 host.send(crate::message_context::EVENT, reply);
             }
             return;
         }
+        crate::watch::mark_self_write();
         let change = task_permission_change(action, &data);
         let result = self.data.run_command(action, data);
         self.schedule_project_spec(action, &result);
@@ -2208,6 +2316,7 @@ impl Shell {
     ) {
         match result {
             Ok(Some(document)) => {
+                crate::watch::mark_self_write();
                 let result = self
                     .data
                     .run_command(crate::settings::SETTINGS_IMPORT, document);
@@ -2361,10 +2470,7 @@ impl Shell {
             }
             Err(error) => {
                 if crate::providers::is_command(action) {
-                    self.revision += 1;
-                    if let Some(host) = &self.nsh {
-                        host.send(nsh::SNAPSHOT, self.snapshot_payload());
-                    }
+                    self.send_snapshot();
                 }
                 eprintln!("ADA: {action} rejected: {error}");
                 let message = json!({
@@ -2464,7 +2570,7 @@ impl Shell {
         host.send(crate::window::CHROME, self.chrome.payload());
     }
 
-    fn snapshot_payload(&self) -> Value {
+    fn snapshot_payload_for(&self, revision: u64) -> Value {
         if let Some(host) = &self.nsh {
             host.set_asset_dirs(&self.data.data_dir, &self.data.projects);
         }
@@ -2472,7 +2578,7 @@ impl Shell {
             srv.update_projects(&self.data.projects);
         }
         let mut payload = snapshot::with_media_base_url(
-            snapshot::build_open(&self.data, self.revision, self.open_task_id.as_deref()),
+            snapshot::build_open(&self.data, revision, self.open_task_id.as_deref()),
             self.media_http
                 .as_ref()
                 .map(crate::media_http::MediaHttp::base_url)
@@ -2483,9 +2589,15 @@ impl Shell {
     }
 
     /// Sends the current snapshot, including messages for the one open task when the views have one.
-    fn send_snapshot(&self) {
-        if let Some(host) = &self.nsh {
-            host.send(nsh::SNAPSHOT, self.snapshot_payload());
+    /// The revision advances only when the visible snapshot actually changed.
+    fn send_snapshot(&mut self) {
+        let sent = {
+            let Some(host) = &self.nsh else { return };
+            let payload = self.snapshot_payload_for(self.revision + 1);
+            host.send(nsh::SNAPSHOT, payload)
+        };
+        if sent {
+            self.revision += 1;
         }
     }
 
@@ -2613,7 +2725,6 @@ impl Shell {
         self.open_task_id = Some(id.to_owned());
         let project = self.project_of(id);
         self.hold_project(project);
-        self.revision += 1;
         self.send_snapshot();
         eprintln!("ADA: ada.task.open {id}");
     }
@@ -2629,7 +2740,6 @@ impl Shell {
         }
         self.open_task_id = None;
         self.hold_project(None);
-        self.revision += 1;
         self.send_snapshot();
         eprintln!("ADA: ada.task.close {id}");
     }
@@ -2749,7 +2859,6 @@ impl Shell {
         self.data.apply_reload(outcome.staged);
         let panel = self.data.panel.clone();
         self.adopt_panel_state(panel);
-        self.revision += 1;
         let plugins_changed = self.data.refresh_plugins(self.plugins.as_deref());
         self.close_to_tray.store(
             tray::close_to_tray_setting(&self.data.effective_settings()),

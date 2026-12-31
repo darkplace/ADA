@@ -134,6 +134,25 @@ pub fn load_prompt_packs(store: &PluginStore) -> Vec<PromptPackContent> {
     out
 }
 
+/// Whether a prompt-pack entry is one of the optional `sculta-mcp` game-assets packs. Those packs
+/// are injected only when the plugin is installed and enabled AND both Sculta and Blender were
+/// detected; every other plugin pack keeps its existing behaviour.
+fn is_sculta_game_assets_pack(plugin_id: &str, entry: &ada_domain::PromptEntry) -> bool {
+    if !plugin_id.eq_ignore_ascii_case("sculta-mcp") {
+        return false;
+    }
+    let haystack = format!(
+        "{} {} {}",
+        entry.file,
+        entry.name.as_deref().unwrap_or(""),
+        entry.description.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    ["game", "asset", "sculta", "blender", ".blend"]
+        .iter()
+        .any(|needle| haystack.contains(needle))
+}
+
 /// Builds the orchestrator prompt addenda contributed by enabled plugins:
 /// 1. `.md` files from `promptPacks` (respecting `config.disabled_prompts` `"<pluginId>:<file>"`)
 /// 2. `manifest.addendum` `.md` matching `target_kind` (`file` / `folder` / `url`)
@@ -149,6 +168,7 @@ pub fn prompt_blocks(
     let Ok(installed) = plugin_store.list() else {
         return Vec::new();
     };
+    let local_ready = env.runtime.game_assets.local_ready();
     let mut blocks = Vec::new();
     for plugin in installed.into_iter().filter(|p| p.enabled) {
         if !plugin.manifest.surfaces.contains(&PluginSurface::Orchestrator) {
@@ -159,6 +179,9 @@ pub fn prompt_blocks(
         let pname = &plugin.manifest.name;
 
         for entry in &plugin.manifest.prompts {
+            if !local_ready && is_sculta_game_assets_pack(pid, entry) {
+                continue;
+            }
             if !goal_matches(entry.goal, goal) || !target_matches(entry.target, target_kind) {
                 continue;
             }

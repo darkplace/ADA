@@ -1,16 +1,9 @@
-// The strings the project page adds for the goal mode, the prompt library, the deletion and the
-// declarations (en, es, ar). Where the legacy has the text it is the legacy's own (`src/shared/locales`);
-// the declarations and the deletion body are this app's. Merged into `STRINGS` by `i18n.ts`.
+// The strings the project page adds for the prompt library, the deletion and the declarations
+// (en, es, ar). Where the legacy has the text it is the legacy's own (`src/shared/locales`); the
+// declarations and the deletion body are this app's. Merged into `STRINGS` by `i18n.ts`.
 import type { Lang } from "./types";
 
 const rows: [string, string, string, string][] = [
-  ["project.runAsGoal", "Run as goal", "Ejecutar como objetivo", "تشغيل كهدف"],
-  [
-    "project.goalBudgetHint",
-    "0 means no budget. The goal keeps working until it is complete, fails twice or reaches the cap.",
-    "0 significa sin presupuesto. El objetivo sigue hasta completarse, fallar dos veces o alcanzar el tope.",
-    "0 تعني بلا ميزانية. يستمر الهدف حتى يكتمل أو يفشل مرتين أو يبلغ الحد.",
-  ],
   ["project.ideas", "Ideas for this goal", "Ideas para este objetivo", "أفكار لهذا الهدف"],
   ["project.templates", "Templates", "Plantillas", "القوالب"],
   [

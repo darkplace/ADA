@@ -6,8 +6,8 @@
 //! `keys.rev` settings row and the `<data_dir>/locks` directory signature.
 //! Tests always pass an explicit temporary path and never touch `~/.config/ADA`.
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,125 @@ pub const KEYS_REV_KEY: &str = "keys.rev";
 pub const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Longest a continuous stream of changes waits before a reload is still reported.
 pub const MAX_COALESCE: Duration = Duration::from_millis(1_500);
+/// Quiet window that folds in-process writes (turn worker and command handlers) into one refresh.
+pub const SELF_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Longest a continuous stream of in-process writes waits before a refresh is still reported.
+pub const SELF_MAX_COALESCE: Duration = Duration::from_millis(1_500);
+
+/// Process-local provenance for writes made by this process: the watcher treats a data version
+/// bump as self-written while a guard is active or a mark is pending.
+static SELF_WRITES: AtomicUsize = AtomicUsize::new(0);
+static SELF_WRITE_PENDING: AtomicBool = AtomicBool::new(false);
+static SELF_PENDING_MS: AtomicU64 = AtomicU64::new(0);
+static WAKE_GEN: AtomicU64 = AtomicU64::new(0);
+static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+fn wake_state() -> &'static (Mutex<u64>, Condvar) {
+    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn wake_watchers() {
+    WAKE_GEN.fetch_add(1, Ordering::SeqCst);
+    let (lock, cond) = wake_state();
+    if let Ok(mut generation) = lock.lock() {
+        *generation = WAKE_GEN.load(Ordering::SeqCst);
+        cond.notify_all();
+    }
+}
+
+fn self_mark_pending() {
+    SELF_PENDING_MS.store(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis() as u64),
+        Ordering::SeqCst,
+    );
+    SELF_WRITE_PENDING.store(true, Ordering::SeqCst);
+}
+
+fn self_pending_fresh() -> bool {
+    if !SELF_WRITE_PENDING.load(Ordering::SeqCst) {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis() as u64);
+    now.saturating_sub(SELF_PENDING_MS.load(Ordering::SeqCst)) < 500
+}
+
+/// Tells the watcher that the next commit is ours, not another process's.
+pub fn mark_self_write() {
+    self_mark_pending();
+    wake_watchers();
+}
+
+/// Marks every commit made on this thread while the guard lives as an in-process write and wakes
+/// the watcher so the coalesced refresh can start after the quiet window.
+#[must_use]
+pub struct SelfWriteGuard;
+
+impl Drop for SelfWriteGuard {
+    fn drop(&mut self) {
+        SELF_WRITES.fetch_sub(1, Ordering::SeqCst);
+        self_mark_pending();
+        wake_watchers();
+    }
+}
+
+pub fn begin_self_write() -> SelfWriteGuard {
+    SELF_WRITES.fetch_add(1, Ordering::SeqCst);
+    wake_watchers();
+    SelfWriteGuard
+}
+
+fn self_write_active() -> bool {
+    if SELF_WRITES.load(Ordering::SeqCst) > 0 {
+        SELF_WRITE_PENDING.store(false, Ordering::SeqCst);
+        return true;
+    }
+    if SELF_WRITE_PENDING.load(Ordering::SeqCst) {
+        if !self_pending_fresh() {
+            SELF_WRITE_PENDING.store(false, Ordering::SeqCst);
+            return false;
+        }
+        SELF_WRITE_PENDING.store(false, Ordering::SeqCst);
+        return true;
+    }
+    false
+}
+
+fn wait_for_wake(timeout: Duration, seen: &mut u64) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (lock, cond) = wake_state();
+        let guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                std::thread::sleep(timeout);
+                return;
+            }
+        };
+        if *guard != *seen {
+            *seen = *guard;
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let (guard, _) = match cond.wait_timeout(guard, remaining) {
+            Ok(pair) => pair,
+            Err(_) => return,
+        };
+        if *guard != *seen {
+            *seen = *guard;
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+    }
+}
 
 /// What moved between two ticks of [`ChangeWatcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,11 +147,12 @@ pub struct WatchDiff {
     pub db_changed: bool,
     pub keys_changed: bool,
     pub locks_changed: bool,
+    pub self_changed: bool,
 }
 
 impl WatchDiff {
     pub fn any(self) -> bool {
-        self.db_changed || self.keys_changed || self.locks_changed
+        self.db_changed || self.keys_changed || self.locks_changed || self.self_changed
     }
 }
 
@@ -41,19 +161,37 @@ impl WatchDiff {
         self.db_changed |= other.db_changed;
         self.keys_changed |= other.keys_changed;
         self.locks_changed |= other.locks_changed;
+        self.self_changed |= other.self_changed;
     }
 }
 
-/// Folds a burst of watch ticks into one diff: reports after [`DEBOUNCE`] of quiet or at most
-/// [`MAX_COALESCE`] after the first change so continuous writes still refresh the views.
-#[derive(Default)]
+/// Folds a burst of watch ticks into one diff: reports after the quiet window of quiet or at most
+/// the cap after the first change so continuous writes still refresh the views.
 struct Coalescer {
     pending: WatchDiff,
     first: Option<Instant>,
     last: Option<Instant>,
+    quiet: Duration,
+    cap: Duration,
+}
+
+impl Default for Coalescer {
+    fn default() -> Self {
+        Self::new(DEBOUNCE, MAX_COALESCE)
+    }
 }
 
 impl Coalescer {
+    fn new(quiet: Duration, cap: Duration) -> Self {
+        Self {
+            pending: WatchDiff::default(),
+            first: None,
+            last: None,
+            quiet,
+            cap,
+        }
+    }
+
     fn observe(&mut self, diff: WatchDiff, now: Instant) -> Option<WatchDiff> {
         if diff.any() {
             if self.first.is_none() {
@@ -64,9 +202,9 @@ impl Coalescer {
         }
         let first = self.first?;
         let last = self.last.unwrap_or(first);
-        let quiet = now.duration_since(last) >= DEBOUNCE;
-        let capped = now.duration_since(first) >= MAX_COALESCE;
-        if quiet || capped {
+        let is_quiet = now.duration_since(last) >= self.quiet;
+        let capped = now.duration_since(first) >= self.cap;
+        if is_quiet || capped {
             let out = std::mem::take(&mut self.pending);
             self.first = None;
             self.last = None;
@@ -82,8 +220,8 @@ impl Coalescer {
             return max;
         };
         let last = self.last.unwrap_or(first);
-        let quiet_at = last + DEBOUNCE;
-        let cap_at = first + MAX_COALESCE;
+        let quiet_at = last + self.quiet;
+        let cap_at = first + self.cap;
         let deadline = quiet_at.min(cap_at);
         deadline
             .saturating_duration_since(now)
@@ -137,11 +275,16 @@ impl ChangeWatcher {
         let next_version = query_data_version(&self.conn)?;
         if next_version != self.data_version {
             self.data_version = next_version;
-            diff.db_changed = true;
             let next_rev = query_keys_rev(&self.conn);
-            if next_rev != self.keys_rev {
-                self.keys_rev = next_rev;
-                diff.keys_changed = true;
+            let keys_moved = next_rev != self.keys_rev;
+            self.keys_rev = next_rev;
+            if self_write_active() {
+                diff.self_changed = true;
+            } else {
+                diff.db_changed = true;
+                if keys_moved {
+                    diff.keys_changed = true;
+                }
             }
         }
 
@@ -212,10 +355,18 @@ impl WatchHandle {
         let thread = std::thread::Builder::new()
             .name("ada-change-watcher".into())
             .spawn(move || {
-                let mut coalescer = Coalescer::default();
+                let mut coalescer = Coalescer::new(DEBOUNCE, MAX_COALESCE);
+                let mut self_coalescer = Coalescer::new(SELF_DEBOUNCE, SELF_MAX_COALESCE);
+                let mut wake_seen = WAKE_GEN.load(Ordering::SeqCst);
                 while !flag.load(Ordering::Relaxed) {
-                    let wait = coalescer.wait_hint(Instant::now(), step);
-                    std::thread::sleep(wait);
+                    let now = Instant::now();
+                    let mut wait = coalescer
+                        .wait_hint(now, step)
+                        .min(self_coalescer.wait_hint(now, step));
+                    if SELF_WRITES.load(Ordering::SeqCst) > 0 || self_pending_fresh() {
+                        wait = wait.min(Duration::from_millis(50));
+                    }
+                    wait_for_wake(wait, &mut wake_seen);
                     if flag.load(Ordering::Relaxed) {
                         break;
                     }
@@ -223,7 +374,28 @@ impl WatchHandle {
                         Ok(diff) => diff,
                         Err(_) => WatchDiff::default(),
                     };
-                    if let Some(combined) = coalescer.observe(diff, Instant::now()) {
+                    let now = Instant::now();
+                    let external = WatchDiff {
+                        db_changed: diff.db_changed,
+                        keys_changed: diff.keys_changed,
+                        locks_changed: diff.locks_changed,
+                        self_changed: false,
+                    };
+                    let own = WatchDiff {
+                        self_changed: diff.self_changed,
+                        ..WatchDiff::default()
+                    };
+                    let mut reported: Option<WatchDiff> = None;
+                    if let Some(out) = coalescer.observe(external, now) {
+                        reported = Some(out);
+                    }
+                    if let Some(out) = self_coalescer.observe(own, now) {
+                        match reported.as_mut() {
+                            Some(combined) => combined.merge(out),
+                            None => reported = Some(out),
+                        }
+                    }
+                    if let Some(combined) = reported {
                         on_change(combined);
                     }
                 }

@@ -74,7 +74,7 @@ archived = ?20, permission_mode = ?21, goal_json = ?22, in_work = ?23, permissio
 target_kind = ?25, target_path = ?26 WHERE id = ?1";
 
 const MESSAGE_COLUMNS: &str = "id, task_id, role, body, evidence_json, created_at, ordinal, \
-attachments_json, model_text, context_json";
+attachments_json, model_text, context_json, reasoning";
 
 const EVENT_COLUMNS: &str = "id, task_id, at, kind, summary, payload";
 
@@ -519,8 +519,8 @@ fn insert_message(conn: &Connection, message: &Message) -> Result<(), StoreError
     let attachments = serde_json::to_string(&message.attachments)?;
     let context = serde_json::to_string(&message.context)?;
     conn.execute(
-        "INSERT INTO messages (id, task_id, role, body, evidence_json, created_at, ordinal, attachments_json, model_text, context_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO messages (id, task_id, role, body, evidence_json, created_at, ordinal, attachments_json, model_text, context_json, reasoning)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             message.id.as_str(),
             message.task_id.as_str(),
@@ -532,6 +532,7 @@ fn insert_message(conn: &Connection, message: &Message) -> Result<(), StoreError
             attachments,
             message.model_text.as_deref().unwrap_or(""),
             context,
+            message.reasoning.as_deref().unwrap_or(""),
         ],
     )?;
     Ok(())
@@ -867,6 +868,8 @@ fn message_from_row(row: &Row<'_>) -> Result<Message, StoreError> {
     let attachments_json: String = row.get(7)?;
     let model_text: String = row.get(8)?;
     let context_json: String = row.get(9)?;
+    // Older rows upgraded from schema 21 may carry NULL (or an empty default).
+    let reasoning: Option<String> = row.get(10).ok().flatten();
     let attachments = serde_json::from_str(&attachments_json).unwrap_or_else(|error| {
         eprintln!("Invalid messages.attachments_json for message {id}: {error}");
         Vec::new()
@@ -878,6 +881,7 @@ fn message_from_row(row: &Row<'_>) -> Result<Message, StoreError> {
         role: MessageRole::parse(&role)?,
         body: row.get(3)?,
         model_text: Some(model_text).filter(|text| !text.trim().is_empty()),
+        reasoning: reasoning.filter(|text| !text.trim().is_empty()),
         context,
         evidence: serde_json::from_str(&evidence_json)?,
         attachments,

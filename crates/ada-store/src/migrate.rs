@@ -5,7 +5,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use crate::error::StoreError;
 
 /// Schema this build knows how to apply. Newer files are refused.
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 
 const SCHEMA_VERSION_SQL: &str = "
 CREATE TABLE schema_version (
@@ -128,6 +128,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 21,
         name: "project_spec_state",
         sql: include_str!("../migrations/0021_project_spec_state.sql"),
+    },
+    Migration {
+        version: 22,
+        name: "message_reasoning",
+        sql: include_str!("../migrations/0022_message_reasoning.sql"),
     },
 ];
 

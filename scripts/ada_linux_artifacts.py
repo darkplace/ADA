@@ -31,9 +31,19 @@ The AppImage patches the built libruntime so it runs from its runtime mount path
   $ORIGIN RPATH; AppRun changes to the AppDir before executing them, so the kernel loads the
   bundled glibc loader while /proc/self/exe and the WebKit process name stay correct.
 - The WebKit libraries have their hardcoded helper/injected-bundle directories rewritten to
-  cwd-relative paths of the same byte length, and their helpers/processes live in the AppDir.
+  cwd-relative paths of the same byte length, and their hardcoded /usr/bin/bwrap and
+  /usr/bin/xdg-dbus-proxy paths rewritten to length-preserving cwd-relative AppImage wrapper
+  paths (bin//////bwrap and bin//////xdg-dbus-proxy); their helpers/processes live in the AppDir.
 - Helper programs spawned with arbitrary working directories (ada-render, ada-game, ffmpeg,
   bwrap, xdg-dbus-proxy) are small shell wrappers that exec the bundled loader explicitly.
+- The bundled bin/bwrap wrapper is WebKit-aware: only a WebKit sandbox invocation (bwrap --args FD
+  before the option separator -- and a patched WebKit helper or xdg-dbus-proxy command after it)
+  is rewritten. The NUL-separated sandbox options read from FD have the relative WebKit helper
+  bind destination rewritten to /run/ada-app; the CLI gets --ro-bind "$APPDIR" /run/ada-app and
+  --chdir /run/ada-app before the separator (replacing any CLI --chdir pair); and the proxy
+  command is rewritten to the bundled loader plus bundled xdg-dbus-proxy.bin. Non-WebKit
+  invocations (ADA's exec sandbox) execute the bundled bubblewrap with their original arguments
+  unchanged.
 """
 import argparse
 import gzip
@@ -614,21 +624,51 @@ def download(url, destination):
     destination.write_bytes(data)
 
 
+WEBKIT_LIBRARY_SONAMES = {
+    "webkitgtk-6.0": "libwebkitgtk-6.0.so.4",
+    "webkit2gtk-4.1": "libwebkit2gtk-4.1.so.0",
+}
+
+# WebKit hardcodes these host sandbox tool paths; redirect them to the AppImage bin/ wrappers.
+WEBKIT_SANDBOX_TOOLS = {
+    b"/usr/bin/bwrap": "bin/bwrap",
+    b"/usr/bin/xdg-dbus-proxy": "bin/xdg-dbus-proxy",
+}
+
+SANDBOX_DISABLE_VARS = ("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS",)
+
+
+def padded_relative_path(relative, length, original):
+    """Return a cwd-relative path padded with redundant / to match the original byte length."""
+    if len(relative) > length:
+        fail(f"internal error: relative path {relative!r} is longer than {original!r}")
+    head, _, tail = relative.partition("/")
+    if not tail:
+        fail(f"internal error: relative path has no directory component: {relative!r}")
+    padded = head + "/" * (1 + length - len(relative)) + tail
+    return padded.encode()
+
+
 def patch_webkit_library(path, webkit_name):
     old_base = f"/usr/lib/{webkit_name}".encode()
     old_injected = f"/usr/lib/{webkit_name}/injected-bundle/".encode()
-    new_base = old_base.lstrip(b"/") + b"/"
-    new_injected = old_injected.lstrip(b"/") + b"/"
+    replacements = [
+        (old_injected, old_injected.lstrip(b"/") + b"/"),
+        (old_base, old_base.lstrip(b"/") + b"/"),
+    ]
+    for old_path, relative in WEBKIT_SANDBOX_TOOLS.items():
+        replacements.append((old_path, padded_relative_path(relative, len(old_path), old_path)))
     data = path.read_bytes()
-    for old, new in ((old_injected, new_injected), (old_base, new_base)):
+    for old, new in replacements:
         if len(old) != len(new):
             fail(f"internal error: webkit path patch length mismatch for {old!r}")
         if old not in data:
             fail(f"cannot find {old!r} in {path}; unsupported WebKit build")
         data = data.replace(old, new)
+    for old, _ in replacements:
+        if old in data:
+            fail(f"webkit path patch incomplete in {path}: {old!r} remains")
     path.write_bytes(data)
-    if old_base in data or old_injected in data:
-        fail(f"webkit path patch incomplete in {path}")
 
 
 def wrapper_script(api_depth, real_path, loader):
@@ -641,6 +681,207 @@ def wrapper_script(api_depth, real_path, loader):
         "fi\n"
         f"exec \"$APPDIR/lib/{loader}\" --library-path \"$APPDIR/lib\" \"$APPDIR/{real_path}\" \"$@\"\n"
     )
+
+
+def bwrap_wrapper_script(api_depth, real_path, loader):
+    return (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "if [ -z \"${APPDIR:-}\" ]; then\n"
+        "  dir=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+        f"  APPDIR=$(CDPATH= cd -- \"$dir/{api_depth}\" && pwd)\n"
+        "fi\n"
+        "run_bwrap() {\n"
+        f"  exec \"$APPDIR/lib/{loader}\" --library-path \"$APPDIR/lib\" \"$APPDIR/{real_path}\" \"$@\"\n"
+        "}\n"
+        "ada_webkit_mode=none\n"
+        "ada_args_fd=\n"
+        "probe_webkit() {\n"
+        "  p_prev=0\n"
+        "  p_sep=0\n"
+        "  p_n=$#\n"
+        "  while [ \"$p_n\" -gt 0 ]; do\n"
+        "    p_arg=$1\n"
+        "    shift\n"
+        "    p_n=$((p_n - 1))\n"
+        "    if [ \"$p_prev\" -eq 1 ]; then\n"
+        "      ada_args_fd=$p_arg\n"
+        "      p_prev=0\n"
+        "      continue\n"
+        "    fi\n"
+        "    if [ \"$p_sep\" -eq 0 ]; then\n"
+        "      if [ \"$p_arg\" = \"--args\" ]; then\n"
+        "        p_prev=1\n"
+        "        continue\n"
+        "      fi\n"
+        "      if [ \"$p_arg\" = \"--\" ]; then\n"
+        "        p_sep=1\n"
+        "        if [ \"$p_n\" -gt 0 ]; then\n"
+        "          case \"$1\" in\n"
+        "            bin/*xdg-dbus-proxy) ada_webkit_mode=proxy ;;\n"
+        "            usr/lib/webkitgtk-6.0/*|usr/lib/webkit2gtk-4.1/*) ada_webkit_mode=webkit ;;\n"
+        "          esac\n"
+        "        fi\n"
+        "        break\n"
+        "      fi\n"
+        "    fi\n"
+        "  done\n"
+        "  if [ -z \"$ada_args_fd\" ]; then\n"
+        "    ada_webkit_mode=none\n"
+        "  fi\n"
+        "}\n"
+        "probe_webkit \"$@\"\n"
+        "if [ \"$ada_webkit_mode\" = none ]; then\n"
+        "  run_bwrap \"$@\"\n"
+        "fi\n"
+        "case \"$ada_args_fd\" in\n"
+        "  ''|*[!0-9]*)\n"
+        "    printf '%s\\n' 'ada bwrap wrapper: invalid --args descriptor for WebKit invocation' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "esac\n"
+        "for tool in sed tr mktemp rm; do\n"
+        "  if ! command -v \"$tool\" >/dev/null 2>&1; then\n"
+        "    printf '%s\\n' \"ada bwrap wrapper: required host tool is missing: $tool\" >&2\n"
+        "    exit 1\n"
+        "  fi\n"
+        "done\n"
+        "tmpbase=${TMPDIR:-/tmp}\n"
+        "if [ ! -d \"$tmpbase\" ]; then\n"
+        "  tmpbase=/tmp\n"
+        "fi\n"
+        "tmpfile=$(mktemp \"$tmpbase/ada-bwrap.XXXXXX\")\n"
+        "if ! tr '\\0' '\\n' <&\"$ada_args_fd\" | sed \\\n"
+        "    -e 's|^usr/lib/webkitgtk-6\\.0/|/run/ada-app/usr/lib/webkitgtk-6.0/|' \\\n"
+        "    -e 's|^usr/lib/webkit2gtk-4\\.1/|/run/ada-app/usr/lib/webkit2gtk-4.1/|' \\\n"
+        "    | tr '\\n' '\\0' > \"$tmpfile\"; then\n"
+        "  rm -f \"$tmpfile\"\n"
+        "  printf '%s\\n' 'ada bwrap wrapper: failed to rewrite WebKit sandbox arguments' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "if [ ! -s \"$tmpfile\" ]; then\n"
+        "  rm -f \"$tmpfile\"\n"
+        "  printf '%s\\n' 'ada bwrap wrapper: rewritten WebKit sandbox arguments are empty' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "newfd=\n"
+        "for candidate in 100 101 102 103; do\n"
+        "  if [ ! -e \"/proc/self/fd/$candidate\" ]; then\n"
+        "    case \"$candidate\" in\n"
+        "      100) exec 100<\"$tmpfile\" ;;\n"
+        "      101) exec 101<\"$tmpfile\" ;;\n"
+        "      102) exec 102<\"$tmpfile\" ;;\n"
+        "      103) exec 103<\"$tmpfile\" ;;\n"
+        "    esac\n"
+        "    newfd=$candidate\n"
+        "    break\n"
+        "  fi\n"
+        "done\n"
+        "rm -f \"$tmpfile\"\n"
+        "if [ -z \"$newfd\" ]; then\n"
+        "  printf '%s\\n' 'ada bwrap wrapper: no free file descriptor for rewritten sandbox arguments' >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "cd \"$APPDIR\"\n"
+        "ada_before=1\n"
+        "ada_expect_args=0\n"
+        "ada_cmd_pending=0\n"
+        "ada_remaining=$#\n"
+        "while [ \"$ada_remaining\" -gt 0 ]; do\n"
+        "  ada_arg=$1\n"
+        "  shift\n"
+        "  ada_remaining=$((ada_remaining - 1))\n"
+        "  if [ \"$ada_expect_args\" -eq 1 ]; then\n"
+        "    set -- \"$@\" \"$newfd\"\n"
+        "    ada_expect_args=0\n"
+        "    continue\n"
+        "  fi\n"
+        "  if [ \"$ada_before\" -eq 1 ]; then\n"
+        "    if [ \"$ada_arg\" = \"--args\" ]; then\n"
+        "      set -- \"$@\" \"$ada_arg\"\n"
+        "      ada_expect_args=1\n"
+        "      continue\n"
+        "    fi\n"
+        "    if [ \"$ada_arg\" = \"--chdir\" ] && [ \"$ada_remaining\" -gt 0 ]; then\n"
+        "      shift\n"
+        "      ada_remaining=$((ada_remaining - 1))\n"
+        "      continue\n"
+        "    fi\n"
+        "    if [ \"$ada_arg\" = \"--\" ]; then\n"
+        "      set -- \"$@\" --ro-bind \"$APPDIR\" /run/ada-app --chdir /run/ada-app --\n"
+        "      ada_before=0\n"
+        "      ada_cmd_pending=1\n"
+        "      continue\n"
+        "    fi\n"
+        "    set -- \"$@\" \"$ada_arg\"\n"
+        "    continue\n"
+        "  fi\n"
+        "  if [ \"$ada_cmd_pending\" -eq 1 ]; then\n"
+        "    if [ \"$ada_webkit_mode\" = proxy ]; then\n"
+        f"      set -- \"$@\" \"/run/ada-app/lib/{loader}\" --library-path /run/ada-app/lib /run/ada-app/bin/xdg-dbus-proxy.bin\n"
+        "    else\n"
+        "      set -- \"$@\" \"$ada_arg\"\n"
+        "    fi\n"
+        "    ada_cmd_pending=0\n"
+        "    continue\n"
+        "  fi\n"
+        "  set -- \"$@\" \"$ada_arg\"\n"
+        "done\n"
+        "run_bwrap \"$@\"\n"
+    )
+
+
+def self_check_appimage(app, webkit_dirs):
+    """Fail the AppImage build if the WebKit sandbox patch or wrapper is incomplete."""
+    for webkit_name in webkit_dirs:
+        soname = WEBKIT_LIBRARY_SONAMES.get(webkit_name)
+        if not soname:
+            fail(f"AppImage self-check: no library name mapped for {webkit_name}")
+        webkit_lib = app / "lib" / soname
+        if not webkit_lib.is_file():
+            fail(f"AppImage self-check: missing bundled WebKit library {soname}")
+        data = webkit_lib.read_bytes()
+        absolute_paths = [
+            f"/usr/lib/{webkit_name}".encode(),
+            f"/usr/lib/{webkit_name}/injected-bundle/".encode(),
+            *WEBKIT_SANDBOX_TOOLS.keys(),
+        ]
+        for absolute in absolute_paths:
+            if absolute in data:
+                fail(f"AppImage self-check: {soname} still contains {absolute.decode()}")
+    bwrap = app / "bin" / "bwrap"
+    bwrap_bin = app / "bin" / "bwrap.bin"
+    proxy = app / "bin" / "xdg-dbus-proxy"
+    for path in (bwrap, bwrap_bin, proxy):
+        if not path.is_file():
+            fail(f"AppImage self-check: missing bundled sandbox tool {path}")
+    wrapper = bwrap.read_text()
+    for token in (
+        "--args",
+        "probe_webkit",
+        "usr/lib/webkitgtk-6.0/",
+        "usr/lib/webkit2gtk-4.1/",
+        "bin/*xdg-dbus-proxy",
+        "/run/ada-app/usr/lib/webkitgtk-6.0/",
+        "/run/ada-app/lib/",
+        "/run/ada-app/bin/xdg-dbus-proxy.bin",
+        "--ro-bind",
+        "/run/ada-app",
+        "--chdir",
+    ):
+        if token not in wrapper:
+            fail(f"AppImage self-check: bin/bwrap wrapper lacks {token!r}")
+    app_run = app / "AppRun"
+    if not app_run.is_file():
+        fail("AppImage self-check: missing AppRun")
+    app_run_text = app_run.read_text()
+    if 'cd "$APPDIR"' not in app_run_text:
+        fail("AppImage self-check: AppRun does not change to $APPDIR")
+    for path in (app_run, bwrap, proxy):
+        text = path.read_text()
+        for variable in SANDBOX_DISABLE_VARS:
+            if variable in text:
+                fail(f"AppImage self-check: {path} mentions {variable}")
 
 
 def build_appimage(package, out, app_id, name, version, arch_host, work_dir):
@@ -879,7 +1120,10 @@ def build_appimage(package, out, app_id, name, version, arch_host, work_dir):
         shutil.copy2(source.resolve(), real)
         os.chmod(real, 0o755)
         wrapper = app_bin / tool
-        wrapper.write_text(wrapper_script("..", f"bin/{tool}.bin", loader))
+        if tool == "bwrap":
+            wrapper.write_text(bwrap_wrapper_script("..", f"bin/{tool}.bin", loader))
+        else:
+            wrapper.write_text(wrapper_script("..", f"bin/{tool}.bin", loader))
         os.chmod(wrapper, 0o755)
 
     app_run = app / "AppRun"
@@ -936,6 +1180,7 @@ cd "$APPDIR"
 exec "$APPDIR/{PKG_DIR}/$mode" "$@"
 ''')
     os.chmod(app_run, 0o755)
+    self_check_appimage(app, webkit_dirs)
 
     output = out / f"{name}-{version}-{appimage_arch}.AppImage"
     env = dict(os.environ)

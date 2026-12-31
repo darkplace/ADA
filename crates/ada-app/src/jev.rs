@@ -729,6 +729,35 @@ pub fn choice_ref(
     parse_choice_answer(&answer, options)
 }
 
+/// Result-returning variant of [`choice_ref`] for the advisory `jev_route`/`jev_review` tools.
+/// Unlike [`choice_ref`], which collapses every failure into `None` for internal fallbacks, this
+/// preserves the honest reason: disabled setting, state over the 8192-byte cap, every provider
+/// without a key, the provider error lines from [`ask_json_ref`], or an invalid choice answer.
+/// Provider order, `jevProvider` and `model_for` selection are the ones in this module.
+pub fn choice_result_ref(
+    settings: &Value,
+    keyring: &dyn Keyring,
+    state: &Value,
+    question: &str,
+    options: &[(String, String)],
+) -> Result<ChoiceAnswer, String> {
+    if !enabled(settings) {
+        return Err("Jev is disabled in Settings (jevEnabled=false)".into());
+    }
+    let Some(body) = build_choice_body(state, question, options) else {
+        if options.len() < 2 || options.len() > 255 {
+            return Err("Jev choice needs 2 to 255 options".into());
+        }
+        return Err(format!(
+            "The Jev state exceeds the {STATE_CAP}-byte cap; shorten the arguments"
+        ));
+    };
+    let answer = ask_json_ref(settings, keyring, &body)?;
+    parse_choice_answer(&answer, options).ok_or_else(|| {
+        "Jev returned an invalid choice answer: unknown choice or non-numeric probabilities".into()
+    })
+}
+
 
 fn build_choice_body(
     state: &Value,

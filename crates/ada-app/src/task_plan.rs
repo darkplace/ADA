@@ -4,7 +4,10 @@
 //! event: `{ requestId, ok, taskId, source, sections, steps }` or `{ requestId, error }`.
 //! When the project has a `docs/spec.md` with useful lists, those become the plan (`source:
 //! "spec"`); otherwise the task/project/global model is asked for one JSON object with sections
-//! and steps (`source: "model"`). A failure never writes a `todos` event.
+//! and steps (`source: "model"`). Regeneration is additive: every step of the newest existing
+//! plan (`todos` or `working.memory`) keeps its content, section, order and status, and only new
+//! non-duplicate Spec or model steps are appended up to `MAX_STEPS`. A failure never writes a
+//! `todos` event.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,15 +21,23 @@ use serde_json::{Value, json};
 pub const COMMAND: &str = crate::commands::TASK_PLAN_GENERATE;
 pub const EVENT_KIND: &str = "todos";
 pub const SPEC_RELATIVE: &str = "docs/spec.md";
+pub const ADR_RELATIVE_DIR: &str = "docs/adr";
 pub const MAX_SECTIONS: usize = 8;
 pub const MAX_STEPS: usize = 50;
 pub const MAX_MODEL_SECTION_STEPS: usize = 12;
 pub const MAX_CONTENT_CHARS: usize = 200;
 pub const MAX_SECTION_CHARS: usize = 80;
 pub const STATUSES: [&str; 4] = ["pending", "in_progress", "completed", "failed"];
+pub const MAX_DOC_CHARS: usize = 4_000;
+pub const MAX_DOCS_TOTAL_CHARS: usize = 8_000;
+pub const MAX_ADR_FILES: usize = 8;
+const MAX_EXISTING_PLAN_PROMPT_CHARS: usize = 12_000;
+const MAX_PROMPT_CHARS: usize = 32_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-const SYSTEM: &str = "You are planning a software task as a short, verifiable plan grouped by sections. Reply with ONLY one JSON object, no prose and no markdown fences, with this exact shape: {\"sections\":[{\"title\":\"...\",\"steps\":[{\"content\":\"...\",\"status\":\"pending\"}]}]}. Use at most 8 sections and at most 12 steps per section (50 steps total). Section titles are non-empty and at most 80 characters; step contents are non-empty and at most 200 characters. Status is one of pending, in_progress, completed, failed. Align sections with the parts and acceptance criteria of the objective. Use only commands, variables and paths valid for the detected OS and shell described in the environment block, and only tools detected there; never invent facts, files, commands, tools or results that the task context does not support. When data is missing, write generic verifiable steps.";
+const SYSTEM: &str = "You are planning a software task as a short, verifiable plan grouped by sections. Reply with ONLY one JSON object, no prose and no markdown fences, with this exact shape: {\"sections\":[{\"title\":\"...\",\"steps\":[{\"content\":\"...\",\"status\":\"pending\"}]}]}. Use at most 8 sections and at most 12 steps per section (50 steps total). Section titles are short plain topic names, non-empty and at most 80 characters, and must not start with phase or stage ordinals such as \"Fase 0:\", \"Phase 1\" or \"Etapa 2\"; step contents are non-empty and at most 200 characters. Status is one of pending, in_progress, completed, failed. Align sections with the parts and acceptance criteria of the objective. Use only commands, variables and paths valid for the detected OS and shell described in the environment block, and only tools detected there; Do not invent facts, files, commands, tools or results that the task context does not support. When data is missing, write generic verifiable steps.";
+
+const ADDITIVE_SYSTEM: &str = "The task already has a saved plan, listed in the user message. Return ONLY additional sections or steps that are NOT already present in the existing plan, aligned with the Spec, the ADR decisions and the user's instructions. Never repeat, rewrite, reset, replace, drop or change the status of an existing step. Keep the same JSON shape and limits; if there is nothing new to add, reply with {\"sections\":[]}.";
 
 /// One step as stored in a `todos` event (`payload.output`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +383,173 @@ pub fn save_todos_event(
     Ok(())
 }
 
+fn parse_plan_rows(value: &Value) -> Vec<PlanStepOut> {
+    let Some(rows) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(content) = row
+            .get("content")
+            .and_then(Value::as_str)
+            .filter(|content| !content.trim().is_empty())
+        else {
+            continue;
+        };
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|status| !status.trim().is_empty())
+            .unwrap_or("pending")
+            .to_owned();
+        let section = row
+            .get("section")
+            .and_then(Value::as_str)
+            .filter(|section| !section.trim().is_empty())
+            .map(str::to_owned);
+        out.push(PlanStepOut {
+            content: content.to_owned(),
+            status,
+            section,
+        });
+    }
+    out
+}
+
+/// Reads the newest non-empty existing plan from `todos` (`payload.output`) or
+/// `working.memory` (`payload.plan` / `payload.workingMemory.plan`), preserving content,
+/// section, status and order.
+pub fn existing_plan(store: &Store, task_id: &TaskId) -> Vec<PlanStepOut> {
+    let Ok(events) = store.events().list_for_task(task_id) else {
+        return Vec::new();
+    };
+    for event in events.iter().rev() {
+        let rows = match event.kind.as_str() {
+            EVENT_KIND => parse_plan_rows(event.payload.get("output").unwrap_or(&Value::Null)),
+            crate::chat::working_memory::EVENT_KIND => {
+                let plan = event
+                    .payload
+                    .get("plan")
+                    .or_else(|| {
+                        event
+                            .payload
+                            .get("workingMemory")
+                            .and_then(|memory| memory.get("plan"))
+                    })
+                    .unwrap_or(&Value::Null);
+                parse_plan_rows(plan)
+            }
+            _ => continue,
+        };
+        if !rows.is_empty() {
+            return rows;
+        }
+    }
+    Vec::new()
+}
+
+/// Bounded project context: `<folder>/docs/spec.md` and sorted `<folder>/docs/adr/*.md`.
+/// Missing or unreadable files are skipped; content is truncated per file and in total.
+fn project_context_docs(folder: &Path) -> Vec<(String, String)> {
+    let mut docs: Vec<(String, String)> = Vec::new();
+    if folder.as_os_str().is_empty() {
+        return docs;
+    }
+    if let Ok(text) = std::fs::read_to_string(folder.join(SPEC_RELATIVE)) {
+        let text = text.trim();
+        if !text.is_empty() {
+            docs.push((SPEC_RELATIVE.to_owned(), truncate_chars(text, MAX_DOC_CHARS)));
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(folder.join(ADR_RELATIVE_DIR)) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("md") && path.is_file()
+            })
+            .collect();
+        files.sort();
+        for file in files.into_iter().take(MAX_ADR_FILES) {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let name = file
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("adr.md");
+            docs.push((
+                format!("{ADR_RELATIVE_DIR}/{name}"),
+                truncate_chars(text, MAX_DOC_CHARS),
+            ));
+        }
+    }
+    let mut used = 0usize;
+    let mut out = Vec::new();
+    for (name, text) in docs {
+        if used >= MAX_DOCS_TOTAL_CHARS {
+            break;
+        }
+        let room = MAX_DOCS_TOTAL_CHARS - used;
+        let text = if text.chars().count() > room {
+            truncate_chars(&text, room)
+        } else {
+            text
+        };
+        used += text.chars().count();
+        out.push((name, text));
+    }
+    out
+}
+
+fn plan_key(content: &str) -> String {
+    match_key(content)
+}
+
+/// Appends new non-duplicate candidates after the existing rows. A candidate duplicates an
+/// existing step (or an earlier candidate) when its normalized content matches, regardless of
+/// section; existing rows keep their content, section, order and status and always win, even
+/// over the step limit; candidates stop at `MAX_STEPS` without error.
+fn merge_plan(existing: Vec<PlanStepOut>, candidates: Vec<PlanStepOut>) -> Vec<PlanStepOut> {
+    let mut out = existing;
+    let mut seen: std::collections::HashSet<String> =
+        out.iter().map(|step| plan_key(&step.content)).collect();
+    for candidate in candidates {
+        if out.len() >= MAX_STEPS {
+            break;
+        }
+        let content = truncate_chars(candidate.content.trim(), MAX_CONTENT_CHARS);
+        if content.is_empty() {
+            continue;
+        }
+        let section = candidate
+            .section
+            .as_deref()
+            .map(str::trim)
+            .filter(|section| !section.is_empty())
+            .map(|section| truncate_chars(section, MAX_SECTION_CHARS));
+        let key = plan_key(&content);
+        if !seen.insert(key) {
+            continue;
+        }
+        let status = if STATUSES.contains(&candidate.status.as_str()) {
+            candidate.status
+        } else {
+            "pending".into()
+        };
+        out.push(PlanStepOut {
+            content,
+            status,
+            section,
+        });
+    }
+    out
+}
+
 /// Whether the task already has a non-empty `todos` or `working.memory` plan.
 pub fn has_plan(store: &Store, task_id: &TaskId) -> bool {
     let Ok(events) = store.events().list_for_task(task_id) else {
@@ -401,6 +579,21 @@ pub fn seed_from_spec(store: &Store, task_id: &TaskId, folder: &Path) -> bool {
     save_todos_event(store, task_id, &steps).is_ok()
 }
 
+/// Seeds the task plan after a late automatic Spec succeeds: skips an unknown task, a task that
+/// already has a `todos`/working-memory plan, and a Spec without usable steps.
+pub fn seed_after_auto_spec(store: &Store, task_id: &str, folder: &Path) -> bool {
+    let Ok(task_id) = TaskId::new(task_id) else {
+        return false;
+    };
+    if store.tasks().get(&task_id).ok().flatten().is_none() {
+        return false;
+    }
+    if has_plan(store, &task_id) {
+        return false;
+    }
+    seed_from_spec(store, &task_id, folder)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Model generation
 // ---------------------------------------------------------------------------------------------
@@ -425,10 +618,19 @@ struct ModelStep {
     status: String,
 }
 
-fn validate_model_plan(value: &Value) -> Result<Vec<PlanStepOut>, String> {
+fn validate_model_plan(value: &Value, allow_empty: bool) -> Result<Vec<PlanStepOut>, String> {
     let plan: ModelPlan = serde_json::from_value(value.clone())
         .map_err(|error| format!("The model returned an invalid plan: {error}"))?;
-    if plan.sections.is_empty() || plan.sections.len() > MAX_SECTIONS {
+    if plan.sections.is_empty() {
+        return if allow_empty {
+            Ok(Vec::new())
+        } else {
+            Err(format!(
+                "The model returned 0 sections; 1 to {MAX_SECTIONS} are required."
+            ))
+        };
+    }
+    if plan.sections.len() > MAX_SECTIONS {
         return Err(format!(
             "The model returned {} sections; 1 to {MAX_SECTIONS} are required.",
             plan.sections.len()
@@ -476,31 +678,33 @@ fn validate_model_plan(value: &Value) -> Result<Vec<PlanStepOut>, String> {
     Ok(out)
 }
 
-fn model_settings(task: &Task, project: &Project, settings: &Value) -> Value {
+fn model_settings(
+    task: &Task,
+    project: &Project,
+    settings: &Value,
+    catalog: &crate::models::ModelCatalog,
+) -> Value {
     let mut target = settings.clone();
-    let provider = task
-        .provider
-        .as_ref()
-        .map(|provider| provider.as_str().trim())
-        .filter(|provider| !provider.is_empty())
-        .unwrap_or_else(|| project.provider.as_str().trim());
+    let pair = crate::pair::effective_task_pair(task, Some(project), catalog);
+    let provider = pair.provider.trim();
     if !provider.is_empty() && crate::providers::resolve(settings, provider).is_some() {
         if let Some(object) = target.as_object_mut() {
             object.insert("provider".into(), json!(provider));
-            let model = if !task.model.trim().is_empty() {
-                task.model.trim()
-            } else {
-                project.model.trim()
-            };
-            if !model.is_empty() {
-                object.insert("model".into(), json!(model));
-            }
+            object.insert("model".into(), json!(pair.model));
         }
     }
     target
 }
 
 fn model_name(info: &crate::providers::ProviderInfo, settings: &Value, target: &Value) -> String {
+    if let Some(model) = target
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        return model.to_owned();
+    }
     if info.id == "local" {
         if let Some(local) = settings
             .get("localModel")
@@ -511,16 +715,51 @@ fn model_name(info: &crate::providers::ProviderInfo, settings: &Value, target: &
             return local.to_owned();
         }
     }
-    target
-        .get("model")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .unwrap_or(info.default_model.as_str())
-        .to_owned()
+    info.default_model.clone()
 }
 
-fn task_prompt(task: &Task, project: &Project, env: &crate::prompt_env::PromptEnvironment) -> String {
+fn existing_plan_prompt(existing: &[PlanStepOut]) -> String {
+    if existing.is_empty() {
+        return String::new();
+    }
+    let mut lines =
+        vec!["Existing plan (already saved; keep every step, section, order and status unchanged):"
+            .to_owned()];
+    for step in existing {
+        let section = step
+            .section
+            .as_deref()
+            .map(str::trim)
+            .filter(|section| !section.is_empty())
+            .map(|section| format!("{section}: "))
+            .unwrap_or_default();
+        lines.push(format!("- [{}] {}{}", step.status, section, step.content));
+    }
+    truncate_chars(&lines.join("\n"), MAX_EXISTING_PLAN_PROMPT_CHARS)
+}
+
+fn docs_prompt(docs: &[(String, String)]) -> String {
+    if docs.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec![
+        "Project Spec and ADR excerpts (authoritative for new steps; align with decisions and the user's instructions):"
+            .to_owned(),
+    ];
+    for (name, text) in docs {
+        parts.push(format!("### {name}\n{text}"));
+    }
+    let joined = parts.join("\n\n");
+    truncate_chars(&joined, MAX_DOCS_TOTAL_CHARS + 400)
+}
+
+fn task_prompt(
+    task: &Task,
+    project: &Project,
+    env: &crate::prompt_env::PromptEnvironment,
+    existing: &[PlanStepOut],
+    docs: &[(String, String)],
+) -> String {
     let mut parts = vec![
         format!("Project: {}", project.name),
         format!("Task: {}", task.effective_title()),
@@ -539,8 +778,19 @@ fn task_prompt(task: &Task, project: &Project, env: &crate::prompt_env::PromptEn
         crate::prompt_env::env_example(env.shell_kind()),
         env.filter_hint()
     ));
-    let joined = parts.join("\n\n");
-    joined.chars().take(12_000).collect()
+    let base: String = parts.join("\n\n").chars().take(12_000).collect();
+    let mut out = base;
+    let existing_block = existing_plan_prompt(existing);
+    if !existing_block.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&existing_block);
+    }
+    let docs_block = docs_prompt(docs);
+    if !docs_block.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&docs_block);
+    }
+    out.chars().take(MAX_PROMPT_CHARS).collect()
 }
 
 fn generate_from_model(
@@ -549,9 +799,11 @@ fn generate_from_model(
     settings: &Value,
     key_of: &dyn Fn(&str) -> Option<String>,
     catalog: &crate::models::ModelCatalog,
+    existing: &[PlanStepOut],
+    docs: &[(String, String)],
     post: &mut dyn FnMut(&PlanRequest<'_>) -> Result<(u16, String), String>,
 ) -> Result<Vec<PlanStepOut>, String> {
-    let target = model_settings(task, project, settings);
+    let target = model_settings(task, project, settings, catalog);
     let provider = target
         .get("provider")
         .and_then(Value::as_str)
@@ -576,14 +828,18 @@ fn generate_from_model(
         return Err(crate::providers::missing_key_message(&info));
     }
     let env = crate::prompt_env::PromptEnvironment::from_current(project.folder.trim());
-    let system = format!("{SYSTEM}\n\n{}", env.environment_block());
+    let mut system = format!("{SYSTEM}\n\n{}", env.environment_block());
+    if !existing.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(ADDITIVE_SYSTEM);
+    }
     let body = json!({
         "model": model,
         "temperature": 0.2,
         "max_tokens": 3000,
         "messages": [
             { "role": "system", "content": system },
-            { "role": "user", "content": task_prompt(task, project, &env) },
+            { "role": "user", "content": task_prompt(task, project, &env, existing, docs) },
         ],
     });
     let url = format!("{}/chat/completions", info.base_url);
@@ -602,7 +858,7 @@ fn generate_from_model(
         .ok_or("The model returned an empty plan.")?;
     let object = crate::intent::extract_json_object(content)
         .map_err(|_| "The model returned an invalid plan: expected a JSON object.".to_owned())?;
-    validate_model_plan(&object)
+    validate_model_plan(&object, !existing.is_empty())
 }
 
 fn section_titles(steps: &[PlanStepOut]) -> Vec<String> {
@@ -646,6 +902,7 @@ pub fn generate_with(
             .map_err(|error| error.to_string())?
             .ok_or("Unknown project.")?;
         let folder = Path::new(project.folder.trim());
+        let existing = existing_plan(store, &task.id);
         let spec = if project.folder.trim().is_empty() {
             Vec::new()
         } else {
@@ -653,12 +910,13 @@ pub fn generate_with(
         };
         let (source, steps) = if spec.is_empty() {
             let catalog = crate::models::ModelCatalog::for_store(store);
-            (
-                "model",
-                generate_from_model(&task, &project, settings, key_of, &catalog, post)?,
-            )
+            let docs = project_context_docs(folder);
+            let candidates = generate_from_model(
+                &task, &project, settings, key_of, &catalog, &existing, &docs, post,
+            )?;
+            ("model", merge_plan(existing, candidates))
         } else {
-            ("spec", spec)
+            ("spec", merge_plan(existing, spec))
         };
         save_todos_event(store, &task.id, &steps).map_err(|error| error.to_string())?;
         Ok(json!({

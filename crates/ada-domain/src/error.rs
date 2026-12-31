@@ -132,6 +132,9 @@ pub enum ValidationError {
     #[error("model_text belongs to a user message only")]
     ModelText,
 
+    #[error("reasoning belongs to an assistant message only")]
+    Reasoning,
+
     #[error("line evidence needs a path and an end line >= start line >= 1")]
     EvidenceLines,
 

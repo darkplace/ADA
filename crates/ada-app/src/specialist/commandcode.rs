@@ -153,10 +153,13 @@ fn signed_in_with(
     if credential.is_some_and(|key| !key.trim().is_empty()) {
         return true;
     }
-    if env_key.is_some_and(|key| !key.is_empty()) {
+    if env_key
+        .and_then(|key| key.to_str())
+        .is_some_and(|key| !key.trim().is_empty())
+    {
         return true;
     }
-    home.is_some_and(|home| home.join(".commandcode").join("auth.json").is_file())
+    home.is_some_and(|home| crate::providers::cli_auth_key_in("commandcode", home).is_some())
 }
 
 pub(crate) fn sign_in_message() -> String {

@@ -1,11 +1,13 @@
 import { signal, Text, View } from "nsh";
 import { ChipGroup, ReadOnlyBlock, SearchableSelect, SwitchField, TextField, modelOptions } from "../ui/inputs";
 import { FormActions, IconButton } from "../ui/kit";
+import { CredentialBadges, CredentialRejectionPanel } from "../ui/credential";
 import { appKind, kindLabel } from "../pipeline";
 import { ErrorBanner, Fact, FormError } from "../ui/surfaces";
 import { TargetEditor } from "./TargetEditor";
 import {
   closeForm,
+  pairForDisplay,
   projectDraft,
   selectedProject,
   setProjectField,
@@ -19,7 +21,7 @@ import {
   providerModelsError,
   providerModelsMap,
 } from "../wave4";
-import type { ChainTarget } from "../types";
+import type { ChainTarget, Provider } from "../types";
 
 // Signals are read inside the JSX only: a component body runs once, the JSX expressions re-run.
 const d = projectDraft;
@@ -56,6 +58,11 @@ export function ProjectForm() {
     if (chain.length > 0) return chain;
     return [{ provider: d().provider, model: d().model, effort: d().orchestratorEffort ?? "default" }];
   };
+  const draftProviderRow = (): Provider | null => {
+    const first = orchChoices()[0];
+    const id = (first?.provider ?? "").trim() || d().provider.trim() || snapshot().selectedProvider;
+    return snapshot().providers.find((row) => row.id === id) ?? null;
+  };
   const specChoices = (): ChainTarget[] => [
     isDefaultSpecialist(d().specialistRuntime)
       ? { runtime: "default", model: "", effort: d().specialistEffort, engine: "cli" }
@@ -64,11 +71,12 @@ export function ProjectForm() {
 
   const onOrchChange = (next: ChainTarget[]) => {
     const first = next[0];
+    const provider = first?.provider ? first.provider : d().provider;
     projectDraft.set({
       ...d(),
       orchestratorChain: next,
       ...(first?.provider ? { provider: first.provider } : {}),
-      ...(first?.model !== undefined ? { model: first.model } : {}),
+      ...(first?.model !== undefined ? { model: pairForDisplay(provider, first.model).model } : {}),
       ...(first?.effort ? { orchestratorEffort: first.effort } : {}),
     });
   };
@@ -162,6 +170,12 @@ export function ProjectForm() {
         onChange={onOrchChange}
         onModeChange={(mode) => setProjectField("orchestratorRotate", mode === "rotate")}
       />
+      {draftProviderRow() === null || (draftProviderRow()!.credentialSource === undefined && draftProviderRow()!.credentialState === undefined) ? null : (
+        <View class="gap-1">
+          <CredentialBadges provider={() => draftProviderRow()!} labelPrefix="project credential" />
+          <CredentialRejectionPanel provider={() => draftProviderRow()!} label="project-credential-rejected" />
+        </View>
+      )}
       <TargetEditor
         role="specialist"
         choices={specChoices()}

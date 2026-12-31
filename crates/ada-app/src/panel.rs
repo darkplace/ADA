@@ -121,13 +121,40 @@ pub const BUILTIN_IDS: [&str; 19] = [
     "needs-you",
 ];
 
-/// The default rail pins: the four core panels, in registry order. Everything else starts unpinned
-/// in `More` and can be pinned by the person.
-pub const DEFAULT_PINNED_IDS: [&str; 4] = ["browser", "terminal", "notes", "work"];
+/// The default rail pins: the eleven core panels in registry order. Everything else starts
+/// unpinned in `More` and can be pinned by the person.
+pub const DEFAULT_PINNED_IDS: [&str; 11] = [
+    "browser",
+    "terminal",
+    "notes",
+    "work",
+    "task-plan",
+    "task-delegations",
+    "task-quality",
+    "task-recap",
+    "usage",
+    "system",
+    "needs-you",
+];
 
-/// The rail state version. Version 2 pins the core panels by default and migrates older documents
-/// once, so an empty `pinned` saved by version 2 stays empty.
-pub const RAIL_VERSION: u32 = 2;
+/// The four panels default-pinned from version 5 on: version 4 and older documents could not know
+/// them and gain them once, in registry order, when missing.
+const NEW_DEFAULT_IDS: [&str; 4] = [
+    "task-delegations",
+    "task-quality",
+    "task-recap",
+    "needs-you",
+];
+
+/// The rail state version. Version 2 pinned the core four and migrated older documents once;
+/// version 3 added `usage` and `system` by default; version 4 added `task-plan`; version 5 pins
+/// the four task panels (`task-delegations`, `task-quality`, `task-recap`, `needs-you`) by default:
+/// version 0/1 documents gain all eleven defaults once, version 2 documents gain `task-plan`,
+/// `usage` and `system` then the new four without losing pins or unpins, version 3 documents gain
+/// `task-plan` then the new four, version 4 documents keep their pins verbatim and gain the new
+/// four once, and version 5 and later are respected verbatim, including an empty `pinned` or one
+/// without any default.
+pub const RAIL_VERSION: u32 = 5;
 
 /// The `More` menu's built-in groups: task, tools. Everything else (usage, system and plugins) is
 /// the third group, "system".
@@ -933,9 +960,16 @@ impl PanelState {
             .get("railVersion")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let (pinned, rail_version) = if version < u64::from(RAIL_VERSION) {
-            // Old documents without a rail version (or older than 2) get the core pins once,
-            // keeping whatever the person had pinned without duplicates.
+        let append_missing = |pinned: &mut Vec<String>, ids: &[&str]| {
+            for id in ids {
+                if is_panel_id(id) && !pinned.iter().any(|seen| seen == id) {
+                    pinned.push((*id).to_owned());
+                }
+            }
+        };
+        let (pinned, rail_version) = if version < 2 {
+            // Documents without a rail version (0) or from version 1 get the eleven default pins
+            // once, keeping whatever the person had pinned without duplicates.
             let mut pinned: Vec<String> = DEFAULT_PINNED_IDS
                 .iter()
                 .filter(|id| is_panel_id(id))
@@ -947,7 +981,28 @@ impl PanelState {
                 }
             }
             (pinned, RAIL_VERSION)
+        } else if version == 2 {
+            // Version 2 predates `task-plan`, `usage` and `system` and the new four; they are added
+            // once in registry order when absent, keeping the stored order and any unpins.
+            let mut pinned = stored_pinned;
+            append_missing(&mut pinned, &["task-plan", "usage", "system"]);
+            append_missing(&mut pinned, &NEW_DEFAULT_IDS);
+            (pinned, RAIL_VERSION)
+        } else if version == 3 {
+            // Version 3 predates `task-plan` and the new four; they are appended once only when
+            // absent, so an existing pin keeps its position and every stored unpin is untouched.
+            let mut pinned = stored_pinned;
+            append_missing(&mut pinned, &["task-plan"]);
+            append_missing(&mut pinned, &NEW_DEFAULT_IDS);
+            (pinned, RAIL_VERSION)
+        } else if version == 4 {
+            // Version 4 keeps its pinned verbatim and gains the four panels it could not know.
+            let mut pinned = stored_pinned;
+            append_missing(&mut pinned, &NEW_DEFAULT_IDS);
+            (pinned, RAIL_VERSION)
         } else {
+            // Version 5 and later are respected verbatim, including an empty `pinned` or one
+            // without any default.
             (
                 stored_pinned,
                 u32::try_from(version).unwrap_or(RAIL_VERSION),

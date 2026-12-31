@@ -3,16 +3,17 @@ import { Button, Input, Menu, MenuItem, Tab, Tabs } from "nsh/base";
 import { goalIcon, goalLabel, targetLabel } from "./labels";
 import { PermissionPicker, normalizePermissionMode } from "../ui/permission-picker";
 import { ActionButton, ActionToolbar, ActionToolbarGroup, ActionToolbarSeparator, DISABLED, FOCUS, HintBox, IconButton, fullTip, round, scopedFit, Tip } from "../ui/kit";
+import { CredentialBadges, CredentialRejectionPanel } from "../ui/credential";
 import { Drawer } from "../ui/overlays";
 import { Badge, CollapsibleSection, Count, EmptyState, ErrorBanner, Fact, FormError, SectionCard, SummaryLine, TonePanel } from "../ui/surfaces";
 import { GLYPH_SIZE, Glyph, GlyphTile } from "../glyph";
 import { openProjectIdentity, ProjectIdentityMark, projectColorHex, projectColorSoft } from "../ui/project-identity";
 import { fmtDate, fmtUsd, fmtWhen } from "../format";
 import {
-  addMutationHandler, animated, blankTask, clearPendingAgent, form, go, notice,
+  addMutationHandler, animated, blankTask, clearPendingAgent, credentialBlocksModel, credentialSendMessage, credentialStatusTip, form, go, notice,
   openAfterCreate, openProjectCreate, openProjectEdit, openStudio, openTaskCreate,
   pendingAgent, projectTasks, saving, selectProject, selectedProject, setPendingAgent,
-  settingNum, snapshot, submitForm, t, taskDraft,
+  settingNum, snapshot, submitForm, t, taskDraft, pairForDisplay,
 } from "../store";
 import { openPanel, centerWidth } from "../panels";
 import { builderReady } from "../builder-backend";
@@ -20,16 +21,16 @@ import { openBuilderWorkspace } from "../builder-workspace";
 import { appKind, kindLabel } from "../pipeline";
 import { playProject, playResultFor, playing } from "../play";
 import { pluginList } from "../plugins";
-import { goalFor, projectSpecView, requestProjectDelete } from "../projectview";
+import { isEmptyModelSpecError, projectSpecView, requestProjectDelete, retryProjectSpec } from "../projectview";
 import { usageProbe } from "../system-probes";
-import type { ChainTarget, Project } from "../types";
+import type { ChainTarget, Project, Provider } from "../types";
 import { failureFor, openPath } from "../fsopen";
 import { ActionBrief } from "./ActionBrief";
 import { AnalysesSection, UnknownsSection } from "./ProjectLedger";
 import { NewProject } from "./NewProject";
 import { ProjectDeleteDialog } from "./ProjectDelete";
 import { ProjectForm } from "./ProjectForm";
-import { GoalMode, ProjectIdeas } from "./ProjectIdeas";
+import { ProjectIdeas } from "./ProjectIdeas";
 import { AgentPicker, EffortPicker } from "./chat/Composer";
 import { ProjectMedia } from "./ProjectMedia";
 import { TargetEditor, boostersForGoal, openBoosterPanel } from "./TargetEditor";
@@ -85,8 +86,9 @@ function saveProjectPatch(p: Project, patch: Partial<{
   orchestratorRotate: boolean; specialistRuntime: string; specialistModel: string; specialistEffort: string; specialistChain: ChainTarget[];
   specialistRotate: boolean;
 }>): void {
-  const provider = patch.provider ?? p.provider;
-  const model = patch.model ?? p.model;
+  const pair = pairForDisplay(patch.provider ?? p.provider, patch.model ?? p.model);
+  const provider = pair.provider;
+  const model = pair.model;
   try {
     host.post("ada.project.save", {
       id: p.id, name: p.name, goal: p.goal, targetKind: p.targetKind, targetPath: p.targetPath,
@@ -155,11 +157,21 @@ effect(() => {
   }
 });
 
+function projectAgentProvider(p: Project): Provider | null {
+  const agent = pendingAgent("project", p.id) ?? { provider: p.provider, model: p.model };
+  return snapshot().providers.find((row) => row.id === agent.provider) ?? null;
+}
+
+function projectCredentialBlocked(p: Project): boolean {
+  const agent = pendingAgent("project", p.id) ?? { provider: p.provider, model: p.model };
+  return credentialBlocksModel(projectAgentProvider(p), agent.model);
+}
+
 function startTask(p: Project, text?: string): void {
   const request = (text ?? requestOf(p)).trim();
-  if (request === "" || saving() || (p.goal === "unlock" && !p.privateUseAcknowledged)) return;
+  if (request === "" || saving() || (p.goal === "unlock" && !p.privateUseAcknowledged) || projectCredentialBlocked(p)) return;
   openTaskCreate(p.id);
-  taskDraft.set({ ...blankTask(), request, permissionMode: modeOf(p), goal: goalFor(p.id, request) });
+  taskDraft.set({ ...blankTask(), request, permissionMode: modeOf(p) });
   starting.set(p.id);
   openAfterCreate.set(p.id);
   submitForm();
@@ -178,6 +190,10 @@ function Composer(props: { project: Project }) {
     const current = projectSaveError();
     return current !== null && current.id === p().id ? current : null;
   };
+  const providerRow = (): Provider | null => projectAgentProvider(p());
+  const credentialBlocked = (): boolean => projectCredentialBlocked(p());
+  const credentialHint = (): string =>
+    credentialSendMessage(providerRow()) || t("providers.rejectedHint");
   const locked = (): boolean => saving() || heldLabel(p()) !== null;
   // Under ~560 px the pickers and the actions cannot share one row without crushing the model name.
   const stackedFooter = (): boolean => centerWidth() <= 560;
@@ -192,12 +208,12 @@ function Composer(props: { project: Project }) {
         <View class="min-w-0 flex-1">
           <ProjectIdeas project={p()} request={requestOf(p())} onUse={(text) => drafts.set({ ...drafts(), [p().id]: text })} onStart={(text) => startTask(p(), text)} />
         </View>
-        <View class="shrink-0">
-          <GoalMode project={p()} />
-        </View>
       </View>
       {form()?.kind === "task" && form()?.mode === "create" ? <FormError /> : null}
       {saveError() === null ? null : <ErrorBanner label="project-save-error" text={saveError()?.message ?? ""} compact />}
+      {credentialBlocked() && providerRow() !== null ? (
+        <CredentialRejectionPanel provider={() => providerRow()!} label={`project-credential-rejected ${p().id}`} />
+      ) : null}
       <View
         class={`border-t border-border/60 pt-3 ${stackedFooter() ? "flex-col items-stretch gap-2" : "flex-row flex-wrap items-center justify-between gap-3"}`}
         accessibilityLabel="composer-footer"
@@ -220,6 +236,9 @@ function Composer(props: { project: Project }) {
             onSelect={(effort) => saveProjectPatch(p(), { orchestratorEffort: effort })}
             alignTop={false}
           />
+          {providerRow() === null || (providerRow()!.credentialSource === undefined && providerRow()!.credentialState === undefined) ? null : (
+            <CredentialBadges provider={() => providerRow()!} labelPrefix={`project ${p().id}`} />
+          )}
         </View>
         <View class={`${stackedFooter() ? "w-full justify-end" : "shrink-0"} min-w-0 flex-row flex-wrap items-center gap-2`}>
           <PermissionPicker
@@ -233,7 +252,7 @@ function Composer(props: { project: Project }) {
               modes.set({ ...modes(), [p().id]: mode });
             }}
           />
-          <ActionButton icon="Play" label={t("common.start", "projects")} accessibilityLabel="composer-start" primary small disabled={requestOf(p()).trim() === "" || locked() || (p().goal === "unlock" && !p().privateUseAcknowledged)} onPress={() => startTask(p())} />
+          <ActionButton icon="Play" label={t("common.start", "projects")} accessibilityLabel="composer-start" primary small hint={credentialBlocked() ? credentialHint() : undefined} disabled={requestOf(p()).trim() === "" || locked() || credentialBlocked() || (p().goal === "unlock" && !p().privateUseAcknowledged)} onPress={() => startTask(p())} />
         </View>
       </View>
     </View>
@@ -279,6 +298,11 @@ function ProjectSpecDetails(props: { project: Project }) {
   const spec = () => projectSpecView(props.project);
   const status = (): string =>
     spec().generating ? t("project.spec.generating") : spec().present ? t("project.spec.ready") : t("project.spec.missing");
+  const rawError = (): string => (spec().error === "" ? t("project.spec.error") : (spec().error ?? ""));
+  const friendlyError = (): boolean => {
+    const error = spec().error;
+    return error !== null && error !== "" && isEmptyModelSpecError(error);
+  };
   return (
     <View class="gap-1.5 border-b border-border py-2" accessibilityLabel="project-spec-details">
       <View class="flex-row items-center gap-1.5">
@@ -307,11 +331,26 @@ function ProjectSpecDetails(props: { project: Project }) {
         </View>
       ) : null}
       {spec().error !== null ? (
-        <Tip tip={fullTip(spec().error === "" ? t("project.spec.error") : spec().error!)} class="min-w-0">
-          <Text class="line-clamp-2 text-xs text-muted-foreground" accessibilityLabel="project-spec-error">
-            {spec().error === "" ? t("project.spec.error") : spec().error!}
-          </Text>
-        </Tip>
+        <View class="gap-1.5">
+          <Tip tip={fullTip(rawError())} class="min-w-0">
+            <Text class="line-clamp-2 text-xs text-muted-foreground" accessibilityLabel="project-spec-error">
+              {friendlyError() ? t("project.spec.emptyModel") : rawError()}
+            </Text>
+          </Tip>
+          {spec().present ? null : (
+            <View class="flex-row">
+              <ActionButton
+                icon="RotateCw"
+                label={t("project.spec.retry")}
+                accessibilityLabel="project-spec-retry"
+                hint={t("project.spec.retryHint")}
+                small
+                disabled={spec().generating}
+                onPress={() => retryProjectSpec(props.project.id)}
+              />
+            </View>
+          )}
+        </View>
       ) : null}
     </View>
   );
@@ -342,6 +381,7 @@ function DetailsDrawer(props: { project: Project }) {
     return [{ runtime: p().specialistRuntime, model: p().specialistModel, effort: p().specialistEffort, engine: "cli" }];
   };
 
+  const credentialLine = (): string => credentialStatusTip(projectAgentProvider(p()));
   const summaryLines = (): [string, string][] => [
     [appKind(p()) !== null ? t("pipeline.projectType") : t("np.summary.target", "projectSummary"), appKind(p()) !== null ? kindLabel(appKind(p())!) : p().targetKind === "none" ? t("project.noTarget") : p().targetPath],
     [t("np.summary.goal"), goalLabel(p().goal)],
@@ -364,6 +404,7 @@ function DetailsDrawer(props: { project: Project }) {
             <View class="gap-2 p-4">
               {held() ? <Text class="text-xs text-warning" accessibilityLabel="project-held">{held()!}</Text> : null}
               {summaryLines().map(([label, value]) => <SummaryLine label={label} value={value} />)}
+              {credentialLine() === "" ? null : <SummaryLine label={t("credentials.source.title")} value={credentialLine()} />}
               <Fact layout="stacked" icon="Folder" label={t("panel.work")} value={p().folder ?? ""} />
               <Fact layout="stacked" label={t("project.localModel")} value={p().localModel} />
               <ProjectSpecDetails project={p()} />

@@ -1,5 +1,6 @@
 import { CHAT_STRINGS } from "./i18n-chat";
 import { QUESTION_STRINGS } from "./i18n-question";
+import { JEV_STRINGS } from "./i18n-jev";
 import { STUDIO_STRINGS } from "./i18n-studio";
 import { TASKVIEW_STRINGS } from "./i18n-taskview";
 import { PANEL_STRINGS } from "./i18n-panels";
@@ -64,6 +65,9 @@ import { ERRANDS_STRINGS } from "./i18n-errands";
 import { PLAN_PROGRESS_STRINGS } from "./i18n-plan-progress";
 import { PERMISSION_STRINGS } from "./i18n-permission";
 import { OPENCODE_STRINGS } from "./i18n-opencode";
+import { CREDENTIALS_STRINGS } from "./i18n-credentials";
+import { MODEL_METADATA_STRINGS } from "./i18n-model-metadata";
+import { TURN_USAGE_STRINGS } from "./i18n-turn-usage";
 
 export const LANGS: { id: Lang; label: string }[] = [
   { id: "en", label: "English" },
@@ -177,7 +181,7 @@ export const STRINGS: Record<Lang, Strings> = {
     "np.analysis.report": "Open report",
     "common.ready": "Ready",
     ingestNote: "Only the path or URL is recorded. Target files are not copied or read; file ingestion is a later milestone.",
-    folderNote: "Saving creates the project folder (data directory / projects / id).",
+    folderNote: "Saving creates the project folder under your home (ADA-Projects/<project>); choose a folder to override it.",
     taskNote: "A new task starts as pending. Open it and send a message to run a chat turn.",
     noticeProjectCreated: "Project created",
     noticeProjectSaved: "Project saved",
@@ -326,7 +330,7 @@ export const STRINGS: Record<Lang, Strings> = {
     "np.analysis.report": "Abrir informe",
     "common.ready": "Listo",
     ingestNote: "Solo se guarda la ruta o la URL. Los archivos del destino no se copian ni se leen; la ingesta de archivos llega en un hito posterior.",
-    folderNote: "Al guardar se crea la carpeta del proyecto (directorio de datos / projects / id).",
+    folderNote: "Al guardar se crea la carpeta del proyecto en tu carpeta personal (ADA-Projects/<proyecto>); elige una carpeta para cambiarla.",
     taskNote: "Una tarea nueva empieza como pendiente. Ábrela y envía un mensaje para ejecutar un turno de chat.",
     noticeProjectCreated: "Proyecto creado",
     noticeProjectSaved: "Proyecto guardado",
@@ -475,7 +479,7 @@ export const STRINGS: Record<Lang, Strings> = {
     "np.analysis.report": "فتح التقرير",
     "common.ready": "جاهز",
     ingestNote: "يُسجَّل المسار أو العنوان فقط. لا تُنسخ ملفات الوجهة ولا تُقرأ؛ استيراد الملفات في مرحلة لاحقة.",
-    folderNote: "يُنشئ الحفظ مجلد المشروع (مجلد البيانات / projects / المعرّف).",
+    folderNote: "يُنشئ الحفظ مجلد المشروع في مجلدك الرئيسي (ADA-Projects/<المشروع>)؛ اختر مجلدًا لاستبداله.",
     taskNote: "تبدأ المهمة الجديدة قيد الانتظار. افتحها وأرسل رسالة لتشغيل جولة محادثة.",
     noticeProjectCreated: "تم إنشاء المشروع",
     noticeProjectSaved: "تم حفظ المشروع",
@@ -580,6 +584,7 @@ for (const { id } of LANGS) Object.assign(STRINGS[id], DEBUG_STRINGS[id], RENDER
 
 for (const id of Object.keys(LANGUAGE_STRINGS) as (keyof typeof LANGUAGE_STRINGS)[]) Object.assign(STRINGS[id], LANGUAGE_STRINGS[id]);
 for (const id of Object.keys(QUESTION_STRINGS) as (keyof typeof QUESTION_STRINGS)[]) Object.assign(STRINGS[id], QUESTION_STRINGS[id]);
+for (const id of Object.keys(JEV_STRINGS) as (keyof typeof JEV_STRINGS)[]) Object.assign(STRINGS[id], JEV_STRINGS[id]);
 for (const { id } of LANGS) Object.assign(STRINGS[id], WAVE1_STRINGS[id]);
 for (const { id } of LANGS) Object.assign(STRINGS[id], WAVE2_STRINGS[id]);
 for (const { id } of LANGS) Object.assign(STRINGS[id], WAVE3_STRINGS[id]);
@@ -588,6 +593,7 @@ for (const { id } of LANGS) Object.assign(STRINGS[id], TOOLING_STRINGS[id]);
 for (const { id } of LANGS) Object.assign(STRINGS[id], PROJECT_IDENTITY_STRINGS[id]);
 for (const { id } of LANGS) Object.assign(STRINGS[id], PROJECT_SPEC_STRINGS[id]);
 for (const { id } of LANGS) Object.assign(STRINGS[id], WAVE5_STRINGS[id], UX_STRINGS[id], PROVIDERS_REPAIR_STRINGS[id], DETECTION_STRINGS[id], SCULTA_STRINGS[id] ?? {});
+for (const { id } of LANGS) Object.assign(STRINGS[id], TURN_USAGE_STRINGS[id]);
 
 const HTTP_WARNINGS = {
   en: "HTTP outside loopback is unencrypted. Use HTTPS to protect requests and responses.",
@@ -617,7 +623,67 @@ for (const { id } of LANGS) {
 
 // Refined ideas and templates for the 11 non en/es/ar languages win over the legacy dictionaries.
 for (const id of Object.keys(TEMPLATE_INTL_STRINGS) as Lang[]) Object.assign(STRINGS[id], TEMPLATE_INTL_STRINGS[id] ?? {});
-for (const { id } of LANGS) Object.assign(STRINGS[id], OPENCODE_STRINGS[id]);
+for (const { id } of LANGS) Object.assign(STRINGS[id], OPENCODE_STRINGS[id], CREDENTIALS_STRINGS[id], MODEL_METADATA_STRINGS[id]);
+
+// New-project folder copy for the 11 locales whose dictionary lives in i18n-languages.ts.
+const HOME_DEFAULT_STRINGS: Partial<Record<Lang, Record<string, string>>> = {
+  ca: {
+    "np.appData": "una carpeta nova a la teva carpeta personal (ADA-Projects/<projecte>)",
+    "np.useAppData": "Usar el valor per defecte a la carpeta personal",
+    folderNote: "En desar es crea la carpeta del projecte a la teva carpeta personal (ADA-Projects/<projecte>); tria una carpeta per canviar-la.",
+  },
+  fr: {
+    "np.appData": "un nouveau dossier dans votre dossier personnel (ADA-Projects/<projet>)",
+    "np.useAppData": "Utiliser le dossier personnel par défaut",
+    folderNote: "L'enregistrement crée le dossier du projet dans votre dossier personnel (ADA-Projects/<projet>) ; choisissez un dossier pour le remplacer.",
+  },
+  pt: {
+    "np.appData": "uma nova pasta na sua pasta pessoal (ADA-Projects/<projeto>)",
+    "np.useAppData": "Usar o padrão da pasta pessoal",
+    folderNote: "Guardar cria a pasta do projeto na sua pasta pessoal (ADA-Projects/<projeto>); escolha uma pasta para substituí-la.",
+  },
+  de: {
+    "np.appData": "ein neuer Ordner in Ihrem Benutzerordner (ADA-Projects/<Projekt>)",
+    "np.useAppData": "Standard im Benutzerordner verwenden",
+    folderNote: "Beim Speichern wird der Projektordner in Ihrem Benutzerordner erstellt (ADA-Projects/<Projekt>); wählen Sie einen Ordner, um ihn zu ändern.",
+  },
+  it: {
+    "np.appData": "una nuova cartella nella tua cartella personale (ADA-Projects/<progetto>)",
+    "np.useAppData": "Usa il default nella cartella personale",
+    folderNote: "Il salvataggio crea la cartella del progetto nella tua cartella personale (ADA-Projects/<progetto>); scegli una cartella per sovrascriverla.",
+  },
+  zh: {
+    "np.appData": "主目录中的新文件夹（ADA-Projects/<项目>）",
+    "np.useAppData": "使用主目录默认位置",
+    folderNote: "保存时在主目录中创建项目文件夹（ADA-Projects/<项目>）；选择文件夹可覆盖此位置。",
+  },
+  ja: {
+    "np.appData": "ホーム内の新しいフォルダ（ADA-Projects/<プロジェクト>）",
+    "np.useAppData": "ホームの既定の場所を使用",
+    folderNote: "保存時にホーム内にプロジェクトフォルダーを作成します（ADA-Projects/<プロジェクト>）。フォルダーを選ぶと変更できます。",
+  },
+  ko: {
+    "np.appData": "홈 안의 새 폴더(ADA-Projects/<프로젝트>)",
+    "np.useAppData": "홈 기본 위치 사용",
+    folderNote: "저장하면 홈 안에 프로젝트 폴더가 생성됩니다(ADA-Projects/<프로젝트>). 폴더를 선택하면 변경됩니다.",
+  },
+  uk: {
+    "np.appData": "нова тека в домашньому каталозі (ADA-Projects/<проєкт>)",
+    "np.useAppData": "Використати типове розташування в домашньому каталозі",
+    folderNote: "Під час збереження створюється папка проєкту в домашньому каталозі (ADA-Projects/<проєкт>); виберіть теку, щоб її змінити.",
+  },
+  ru: {
+    "np.appData": "новая папка в домашнем каталоге (ADA-Projects/<проект>)",
+    "np.useAppData": "Использовать папку по умолчанию в домашнем каталоге",
+    folderNote: "При сохранении создаётся папка проекта в домашнем каталоге (ADA-Projects/<проект>); выберите папку, чтобы её изменить.",
+  },
+  hi: {
+    "np.appData": "होम में नया फ़ोल्डर (ADA-Projects/<प्रोजेक्ट>)",
+    "np.useAppData": "होम का डिफ़ॉल्ट स्थान इस्तेमाल करें",
+    folderNote: "सहेजने पर होम में प्रोजेक्ट फ़ोल्डर बनता है (ADA-Projects/<प्रोजेक्ट>); बदलने के लिए कोई फ़ोल्डर चुनें।",
+  },
+};
+for (const id of Object.keys(HOME_DEFAULT_STRINGS) as Lang[]) Object.assign(STRINGS[id], HOME_DEFAULT_STRINGS[id]);
 
 export function localizedText(locale: Lang, key: string, context?: string): string {
   const variant = context === undefined ? undefined : TRANSLATION_VARIANTS[key]?.[context];

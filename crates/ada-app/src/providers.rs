@@ -1,8 +1,8 @@
 //! Provider preferences, credential presence and typed commands. No key values cross snapshots.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering as AtomicOrdering},
 };
 use std::time::Duration;
@@ -87,6 +87,283 @@ impl Default for ProviderSelection {
     }
 }
 
+/// Where one resolved provider credential came from. Never carries a secret value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CredentialSource {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "settings-env")]
+    SettingsEnv,
+    #[serde(rename = "keyring")]
+    Keyring,
+    #[serde(rename = "env")]
+    Env,
+    #[serde(rename = "cli-auth")]
+    CliAuth,
+}
+
+impl CredentialSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::SettingsEnv => "settings-env",
+            Self::Keyring => "keyring",
+            Self::Env => "env",
+            Self::CliAuth => "cli-auth",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "none" => Some(Self::None),
+            "settings-env" => Some(Self::SettingsEnv),
+            "keyring" => Some(Self::Keyring),
+            "env" => Some(Self::Env),
+            "cli-auth" => Some(Self::CliAuth),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CredentialSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Non-secret state of one provider credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CredentialState {
+    #[default]
+    #[serde(rename = "missing")]
+    Missing,
+    #[serde(rename = "present")]
+    Present,
+    #[serde(rename = "rejected")]
+    Rejected,
+}
+
+impl CredentialState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Present => "present",
+            Self::Rejected => "rejected",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "missing" => Some(Self::Missing),
+            "present" => Some(Self::Present),
+            "rejected" => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for CredentialState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The single resolved credential and its non-secret source. The value is redacted from `Debug`
+/// and never logged or serialized.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedCredential {
+    pub value: String,
+    pub source: CredentialSource,
+}
+
+impl std::fmt::Debug for ResolvedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedCredential")
+            .field("value", &"[REDACTED]")
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+/// In-memory fingerprint of one credential (provider + source + value). Never serialized, logged
+/// or shown; used only to detect that the stored credential changed after a rejection.
+pub(crate) fn credential_fingerprint(
+    provider: &str,
+    source: CredentialSource,
+    value: &str,
+) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in provider
+        .as_bytes()
+        .iter()
+        .chain(b"\0")
+        .chain(source.as_str().as_bytes())
+        .chain(b"\0")
+        .chain(value.as_bytes())
+    {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// One provider's credential fact. The optional fingerprint stays in memory only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialFact {
+    pub source: CredentialSource,
+    pub state: CredentialState,
+    pub(crate) rejected_fingerprint: Option<u64>,
+}
+
+impl Default for CredentialFact {
+    fn default() -> Self {
+        Self {
+            source: CredentialSource::None,
+            state: CredentialState::Missing,
+            rejected_fingerprint: None,
+        }
+    }
+}
+
+/// Shared per-provider credential facts. Cloned handles share the same in-memory map between the
+/// shell (`ProviderSettings`) and worker turns (`ChatHost`).
+#[derive(Clone, Default)]
+pub struct CredentialStore {
+    inner: Arc<Mutex<BTreeMap<String, CredentialFact>>>,
+}
+
+impl std::fmt::Debug for CredentialStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = f.debug_map();
+        for (provider, fact) in map.iter() {
+            out.entry(provider, &(fact.source, fact.state));
+        }
+        out.finish()
+    }
+}
+
+impl CredentialStore {
+    pub(crate) fn fact_for(
+        &self,
+        provider: &str,
+        resolved: Option<&ResolvedCredential>,
+    ) -> CredentialFact {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(resolved) = resolved else {
+            map.remove(provider);
+            return CredentialFact::default();
+        };
+        let fingerprint = credential_fingerprint(provider, resolved.source, &resolved.value);
+        let rejected = map
+            .get(provider)
+            .filter(|fact| {
+                fact.state == CredentialState::Rejected
+                    && fact.source == resolved.source
+                    && fact.rejected_fingerprint == Some(fingerprint)
+            })
+            .map(|_| fingerprint);
+        let fact = CredentialFact {
+            source: resolved.source,
+            state: if rejected.is_some() {
+                CredentialState::Rejected
+            } else {
+                CredentialState::Present
+            },
+            rejected_fingerprint: rejected,
+        };
+        map.insert(provider.to_owned(), fact);
+        fact
+    }
+
+    pub(crate) fn mark_rejected(
+        &self,
+        provider: &str,
+        source: CredentialSource,
+        fingerprint: u64,
+    ) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            provider.to_owned(),
+            CredentialFact {
+                source,
+                state: CredentialState::Rejected,
+                rejected_fingerprint: Some(fingerprint),
+            },
+        );
+    }
+
+    pub(crate) fn mark_accepted(
+        &self,
+        provider: &str,
+        source: CredentialSource,
+        fingerprint: u64,
+    ) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(provider)
+            && existing.state == CredentialState::Rejected
+            && existing.rejected_fingerprint.is_some_and(|rejected| rejected != fingerprint)
+        {
+            return;
+        }
+        map.insert(
+            provider.to_owned(),
+            CredentialFact {
+                source,
+                state: CredentialState::Present,
+                rejected_fingerprint: None,
+            },
+        );
+    }
+
+    pub(crate) fn invalidate(&self, provider: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(provider);
+    }
+
+    pub(crate) fn retain_present(&self, present: &BTreeSet<String>) {
+        let mut map = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|provider, _| present.contains(provider));
+    }
+}
+
+/// Actionable, non-secret text for a rejected credential: names the provider, the source label
+/// and the fix. Never includes the provider body or any secret value.
+pub(crate) fn auth_rejection_message(
+    provider: &str,
+    source: CredentialSource,
+    status: Option<u16>,
+) -> String {
+    let label = ada_llm::find(provider)
+        .map(|preset| preset.label)
+        .unwrap_or(provider);
+    let status_text = status.map(|code| format!(" (HTTP {code})")).unwrap_or_default();
+    if provider == "opencode" {
+        return format!(
+            "The OpenCode Zen Console key is not valid{status_text} (source: {}). Set or refresh a valid Console API key in Settings > Providers, or switch to another provider or model. Paid OpenCode models require a Console key; free models only run inside the OpenCode CLI.",
+            source.as_str()
+        );
+    }
+    match source {
+        CredentialSource::SettingsEnv => format!(
+            "{label}'s API key from the settings {{env:...}} reference was rejected{status_text}. Update the referenced environment variable or set a new API key in Settings > Providers."
+        ),
+        CredentialSource::Keyring => format!(
+            "{label}'s saved key was rejected{status_text} from the keyring. Replace or clear the saved key in Settings > Providers."
+        ),
+        CredentialSource::Env => format!(
+            "{label}'s API key from its environment variable was rejected{status_text}. Update that environment variable or set a new API key in Settings > Providers."
+        ),
+        CredentialSource::CliAuth => format!(
+            "{label}'s CLI sign-in credential was rejected{status_text}. Sign in again with the {label} CLI or configure its API key in Settings > Providers."
+        ),
+        CredentialSource::None => format!(
+            "{label} has no configured credential{status_text}. Sign in to {label} or configure its API key in Settings > Providers."
+        ),
+    }
+}
+
 /// Lives in AppData, owned by the GPUI entity. Only booleans and status are exposed to views.
 pub struct ProviderSettings {
     keyring: Result<std::sync::Arc<dyn Keyring>, KeyringError>,
@@ -99,6 +376,8 @@ pub struct ProviderSettings {
     /// Local non-secret CLI route facts, refreshed off the shell/render thread by the model
     /// refresh worker. Defaults to fail-closed (not ready) until the probe answers.
     pub cli_sessions: CliSessions,
+    /// Shared per-provider credential facts (never secret values or serialized fingerprints).
+    credential_state: CredentialStore,
 }
 
 /// The process-wide keyring: backend label plus the single cached instance shared by every
@@ -181,40 +460,46 @@ pub fn selection_for_store(store: &Store) -> Result<ProviderSelection, CommandEr
     let loaded = crate::settings::load(store)?;
     let info = resolve_doc(&loaded.doc, provider)
         .ok_or_else(|| input_error("provider", "unknown provider"))?;
+    let catalog = crate::models::ModelCatalog::for_store(store);
     let model = model.as_deref().map(str::trim).filter(|model| !model.is_empty());
     let Some(model) = model else {
         return Ok(ProviderSelection {
-            provider: provider.into(),
+            provider: info.id,
             model: String::new(),
         });
     };
-    if let Err(error) = validate_info_model(&info, model) {
-        let chain = &loaded.doc["orchestratorChain"];
-        let cli_primary = chain
-            .as_array()
-            .and_then(|a| a.first())
-            .is_some_and(|head| {
-                head.get("runtime").is_some()
-                    && head["provider"] == provider
-                    && head["model"] == model
-            });
-        let catalog = crate::models::ModelCatalog::for_store(store);
-        if !cli_primary
-            || crate::workspace::validate_chain_in(
-                "orchestratorChain",
-                chain,
-                Some(&loaded.doc),
-                Some(&catalog),
-            )
-            .is_err()
-        {
-            return Err(error);
-        }
-    }
-    Ok(ProviderSelection {
-        provider: provider.into(),
+    let selection = ProviderSelection {
+        provider: info.id,
         model: model.into(),
-    })
+    };
+    let healed = crate::pair::effective_selection_pair(&selection, &catalog);
+    if healed.model == selection.model {
+        return Ok(healed);
+    }
+    // The CLI chain-head exception may keep a runtime model, but never one the pair rule
+    // rejects for its provider (a refreshed catalog is authoritative).
+    let chain = &loaded.doc["orchestratorChain"];
+    let cli_primary = chain
+        .as_array()
+        .and_then(|a| a.first())
+        .is_some_and(|head| {
+            head.get("runtime").is_some()
+                && head["provider"] == selection.provider
+                && head["model"] == selection.model
+        });
+    if cli_primary
+        && crate::pair::model_compatible(&selection.provider, &selection.model, &catalog)
+        && crate::workspace::validate_chain_in(
+            "orchestratorChain",
+            chain,
+            Some(&loaded.doc),
+            Some(&catalog),
+        )
+        .is_ok()
+    {
+        return Ok(selection);
+    }
+    Ok(healed)
 }
 
 /// Where credential presence and key resolution may look besides the keyring. `live` reads the
@@ -223,6 +508,8 @@ pub fn selection_for_store(store: &Store) -> Result<ProviderSelection, CommandEr
 pub(crate) struct KeySources {
     pub env_vars: bool,
     pub home: Option<PathBuf>,
+    /// Shared credential facts for turns started by the host; absent in isolated unit tests.
+    pub credential_store: Option<CredentialStore>,
 }
 
 impl KeySources {
@@ -230,6 +517,7 @@ impl KeySources {
         Self {
             env_vars: true,
             home: home_dir(),
+            credential_store: None,
         }
     }
 
@@ -237,6 +525,11 @@ impl KeySources {
         Self::default()
     }
 
+
+    pub(crate) fn with_credential_store(mut self, store: CredentialStore) -> Self {
+        self.credential_store = Some(store);
+        self
+    }
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -304,21 +597,6 @@ pub(crate) struct PresenceSnapshot {
     pub secrets: BTreeMap<&'static str, Option<bool>>,
 }
 
-fn external_key_present_with<F, G>(
-    settings: &serde_json::Map<String, Value>,
-    provider: &str,
-    env: &F,
-    cli_auth: &G,
-) -> bool
-where
-    F: Fn(&str) -> Option<String>,
-    G: Fn(&str) -> Option<String>,
-{
-    env_key_present_with(settings, provider, env)
-        || provider_env_key_with(provider, env).is_some()
-        || cli_auth(provider).is_some()
-}
-
 pub(crate) fn presence_snapshot(
     keyring: Result<std::sync::Arc<dyn Keyring>, KeyringError>,
     status: KeyringStatus,
@@ -363,39 +641,26 @@ where
         status.available = false;
         status.error = Some(error.to_string());
     };
+    let ring = keyring.as_deref().ok();
     let custom_ids = custom_provider_ids(settings);
-    for provider in ada_llm::catalog() {
-        let external = external_key_present_with(settings, provider.id, env, cli_auth);
-        let result = keyring
-            .as_deref()
-            .map_err(Clone::clone)
-            .and_then(|ring| ring.contains(KEYRING_SERVICE, &provider_account(provider.id)));
-        match result {
-            Ok(present) => {
-                presence.insert(provider.id.to_owned(), Some(present || external));
-            }
-            Err(error) => {
-                fail(&error, &mut status);
-                presence.insert(
-                    provider.id.to_owned(),
-                    if external { Some(true) } else { None },
-                );
-            }
-        }
-    }
-    for id in custom_ids {
-        let external = external_key_present_with(settings, &id, env, cli_auth);
+    let mut provider_ids: Vec<String> = ada_llm::catalog()
+        .iter()
+        .map(|provider| provider.id.to_owned())
+        .collect();
+    provider_ids.extend(custom_ids);
+    for id in provider_ids {
+        let resolved = resolve_credential_doc_with(settings, ring, &id, env, cli_auth);
         let result = keyring
             .as_deref()
             .map_err(Clone::clone)
             .and_then(|ring| ring.contains(KEYRING_SERVICE, &provider_account(&id)));
         match result {
-            Ok(present) => {
-                presence.insert(id, Some(present || external));
+            Ok(_) => {
+                presence.insert(id, Some(resolved.is_some()));
             }
             Err(error) => {
                 fail(&error, &mut status);
-                presence.insert(id, if external { Some(true) } else { None });
+                presence.insert(id, resolved.as_ref().map(|_| true));
             }
         }
     }
@@ -453,6 +718,7 @@ impl ProviderSettings {
             presence: BTreeMap::new(),
             secrets: BTreeMap::new(),
             cli_sessions: CliSessions::default(),
+            credential_state: CredentialStore::default(),
         };
         settings.refresh_presence();
         settings
@@ -462,8 +728,9 @@ impl ProviderSettings {
         self.refresh_presence_for(&serde_json::Map::new());
     }
 
-    /// Refreshes keyring presence for the built-in catalog, valid `settings.customProviders`
-    /// entries (`custom:<id>`) and secret slots.
+    /// Refreshes presence from the shared credential resolver for the built-in catalog, valid
+    /// `settings.customProviders` entries (`custom:<id>`) and secret slots, and drops stale facts
+    /// for providers that no longer resolve a credential.
     pub fn refresh_presence_for(&mut self, settings: &serde_json::Map<String, Value>) {
         let snapshot = presence_snapshot_with_sources(
             self.keyring.clone(),
@@ -474,6 +741,204 @@ impl ProviderSettings {
         self.status = snapshot.status;
         self.presence = snapshot.presence;
         self.secrets = snapshot.secrets;
+        self.retain_credential_facts_for_presence();
+    }
+
+    /// Drops cached facts for providers no longer present after a staged presence refresh.
+    pub(crate) fn retain_credential_facts_for_presence(&mut self) {
+        let present: BTreeSet<String> = self
+            .presence
+            .iter()
+            .filter_map(|(provider, present)| (*present == Some(true)).then(|| provider.clone()))
+            .collect();
+        self.credential_state.retain_present(&present);
+    }
+
+    /// Shared credential facts for the shell and worker turns.
+    pub(crate) fn credential_store(&self) -> CredentialStore {
+        self.credential_state.clone()
+    }
+
+    /// The shared credential fact for `provider` under `settings`, re-resolving the credential and
+    /// resetting a `Rejected` state when the value or source changed.
+    pub(crate) fn credential_fact(
+        &self,
+        settings: &serde_json::Map<String, Value>,
+        provider: &str,
+        sources: &KeySources,
+    ) -> CredentialFact {
+        let resolved = resolve_credential_doc_with(
+            settings,
+            self.ring().ok(),
+            provider,
+            &|name| {
+                if sources.env_vars {
+                    std::env::var(name).ok()
+                } else {
+                    None
+                }
+            },
+            &|id| cli_auth_key_for_sources(sources, id),
+        );
+        self.credential_state.fact_for(provider, resolved.as_ref())
+    }
+
+    pub(crate) fn credential_fact_for(
+        &self,
+        settings: &serde_json::Map<String, Value>,
+        provider: &str,
+    ) -> CredentialFact {
+        self.credential_fact(settings, provider, &self.sources)
+    }
+
+    pub(crate) fn resolve_credential_for(
+        &self,
+        settings: &serde_json::Map<String, Value>,
+        provider: &str,
+    ) -> Option<ResolvedCredential> {
+        resolve_credential_doc_with(
+            settings,
+            self.ring().ok(),
+            provider,
+            &|name| {
+                if self.sources.env_vars {
+                    std::env::var(name).ok()
+                } else {
+                    None
+                }
+            },
+            &|id| cli_auth_key_for_sources(&self.sources, id),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_credential_rejected(
+        &mut self,
+        provider: &str,
+        source: CredentialSource,
+        fingerprint: u64,
+    ) {
+        self.credential_state
+            .mark_rejected(provider, source, fingerprint);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_credential_accepted(
+        &mut self,
+        provider: &str,
+        source: CredentialSource,
+        fingerprint: u64,
+    ) {
+        self.credential_state
+            .mark_accepted(provider, source, fingerprint);
+    }
+
+    pub(crate) fn invalidate_credential(&mut self, provider: &str) {
+        self.credential_state.invalidate(provider);
+    }
+
+    /// Invalidates the credential state of every provider whose sources or selection changed
+    /// between two settings documents.
+    pub(crate) fn invalidate_for_settings(
+        &mut self,
+        previous: &serde_json::Map<String, Value>,
+        next: &serde_json::Map<String, Value>,
+    ) {
+        let mut affected = BTreeSet::new();
+        for map_key in ["apiKeys", "providerKeys"] {
+            let empty = serde_json::Map::new();
+            let old = previous
+                .get(map_key)
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let new = next
+                .get(map_key)
+                .and_then(Value::as_object)
+                .unwrap_or(&empty);
+            let mut keys: BTreeSet<&String> = old.keys().collect();
+            keys.extend(new.keys());
+            for key in keys {
+                if old.get(key) != new.get(key) {
+                    affected.insert(key.clone());
+                }
+            }
+        }
+        let custom = |doc: &serde_json::Map<String, Value>| {
+            let mut map = BTreeMap::new();
+            if let Some(entries) = doc.get("customProviders").and_then(Value::as_array) {
+                for entry in entries {
+                    if let Some(id) = custom_provider_id_for_entry(entry) {
+                        map.insert(id, entry.clone());
+                    }
+                }
+            }
+            map
+        };
+        let old_custom = custom(previous);
+        let new_custom = custom(next);
+        let mut custom_ids: BTreeSet<String> = old_custom.keys().cloned().collect();
+        custom_ids.extend(new_custom.keys().cloned());
+        for id in custom_ids {
+            if old_custom.get(&id) != new_custom.get(&id) {
+                affected.insert(id);
+            }
+        }
+        let old_provider = previous
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let new_provider = next
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let old_model = previous
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let new_model = next
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if old_provider != new_provider || old_model != new_model {
+            affected.insert(old_provider.to_owned());
+            affected.insert(new_provider.to_owned());
+        }
+        for provider in affected {
+            if !provider.is_empty() {
+                self.credential_state.invalidate(&provider);
+            }
+        }
+    }
+
+    /// Applies one authenticated probe result (`ada.provider.models` reply) to the shared facts.
+    pub(crate) fn apply_probe_state(
+        &mut self,
+        settings: &serde_json::Map<String, Value>,
+        provider: &str,
+        source: CredentialSource,
+        state: CredentialState,
+    ) {
+        let resolved = self.resolve_credential_for(settings, provider);
+        match (resolved, state) {
+            (Some(resolved), CredentialState::Rejected) if resolved.source == source => {
+                let fingerprint =
+                    credential_fingerprint(provider, resolved.source, &resolved.value);
+                self.credential_state
+                    .mark_rejected(provider, resolved.source, fingerprint);
+            }
+            (Some(resolved), CredentialState::Present) if resolved.source == source => {
+                let fingerprint =
+                    credential_fingerprint(provider, resolved.source, &resolved.value);
+                self.credential_state
+                    .mark_accepted(provider, resolved.source, fingerprint);
+            }
+            (None, CredentialState::Missing) => self.credential_state.invalidate(provider),
+            _ => {}
+        }
     }
 
     /// The keyring handles and backend needed to compute presence on a worker thread.
@@ -501,19 +966,19 @@ impl ProviderSettings {
         }
     }
 
-    /// Cached presence for `provider`, falling back to a live read when a custom provider has not
-    /// been refreshed yet.
+    /// Cached presence for `provider`, falling back to a live resolver read when a custom provider
+    /// has not been refreshed yet.
     pub(crate) fn has_key(&self, provider: &str) -> Option<bool> {
         if let Some(cached) = self.presence.get(provider) {
             return *cached;
         }
-        let external = self.external_key_present(provider);
+        let resolved = resolve_credential(&Value::Null, self.ring().ok(), provider, &self.sources);
         match self
             .ring()
             .and_then(|ring| ring.contains(KEYRING_SERVICE, &provider_account(provider)))
         {
-            Ok(present) => Some(present || external),
-            Err(_) if external => Some(true),
+            Ok(_) => Some(resolved.is_some()),
+            Err(_) if resolved.is_some() => Some(true),
             Err(_) => None,
         }
     }
@@ -612,7 +1077,15 @@ impl ProviderSettings {
                 let loaded = crate::settings::load(store)?;
                 let info = resolve_doc(&loaded.doc, &input.provider)
                     .ok_or_else(|| input_error("provider", "unknown provider"))?;
-                let has_key = self.has_key(&info.id) == Some(true)
+                let fact = self.credential_fact_for(&loaded.doc, &info.id);
+                if fact.state == CredentialState::Rejected {
+                    return Err(input_error(
+                        "provider",
+                        &auth_rejection_message(&info.id, fact.source, None),
+                    ));
+                }
+                let has_key = fact.state != CredentialState::Missing
+                    || self.has_key(&info.id) == Some(true)
                     || env_key_present(&loaded.doc, &info.id);
                 let catalog = store
                     .data_dir()
@@ -632,6 +1105,9 @@ impl ProviderSettings {
                 }
                 let model = input.model.trim();
                 validate_info_model(&info, model)?;
+                if let Some(refusal) = pair_refusal(&info.id, model, &catalog) {
+                    return Err(input_error("model", refusal));
+                }
                 if info.id == "opencode"
                     && opencode_model_route(
                         model,
@@ -660,8 +1136,11 @@ impl ProviderSettings {
                 if let Some(text) = &mirrored {
                     rows.push((crate::settings::SETTINGS_KEY, text.as_str()));
                 }
+                let previous_provider = self.selected.provider.clone();
                 store.settings().set_many(&rows, env.now_ms)?;
                 self.selected = selection;
+                self.invalidate_credential(&previous_provider);
+                self.invalidate_credential(&info.id);
                 (PROVIDER_SET, info.id, info.label)
             }
         };
@@ -714,6 +1193,7 @@ impl ProviderSettings {
     ) -> Result<(), CommandError> {
         match result {
             Ok(()) => {
+                self.credential_state.invalidate(provider);
                 let external = self.external_key_present(provider);
                 self.presence
                     .insert(provider.to_owned(), Some(has_key || external));
@@ -742,8 +1222,6 @@ pub struct ProviderInfo {
     pub key_required: bool,
     pub default_model: String,
     pub models: Vec<String>,
-    /// The reasoning levels the endpoint declares; empty hides the effort and sends none.
-    pub efforts: Vec<String>,
     /// Declared context window size in tokens, when known.
     pub context_tokens: Option<u64>,
     /// Optional provider-specific session header name (e.g. `x-opencode-session`).
@@ -802,8 +1280,10 @@ fn resolve_env_reference<F: Fn(&str) -> Option<String>>(raw: &str, env: &F) -> O
 
 /// A secret reference configured in the settings document: `apiKeys`/`providerKeys` maps or the
 /// custom provider's own `apiKey`/`api_key`/`key`. Only `{env:NAME}` references are resolved.
-fn settings_secret_reference(settings: &Value, provider: &str) -> Option<String> {
-    let doc = settings.as_object()?;
+fn settings_secret_reference_doc(
+    doc: &serde_json::Map<String, Value>,
+    provider: &str,
+) -> Option<String> {
     for map_key in ["apiKeys", "providerKeys"] {
         if let Some(raw) = doc
             .get(map_key)
@@ -820,9 +1300,10 @@ fn settings_secret_reference(settings: &Value, provider: &str) -> Option<String>
     let entries = doc.get("customProviders")?.as_array()?;
     let entry = entries.iter().find(|entry| {
         entry.get("id").and_then(Value::as_str).is_some_and(|raw| {
-            let raw = raw.trim();
-            raw == provider || format!("custom:{raw}") == provider
-                || normalized_custom_id(raw).as_deref() == Some(provider)
+            normalized_custom_id(raw).is_some()
+                && (raw.trim() == provider
+                    || format!("custom:{}", raw.trim()) == provider
+                    || normalized_custom_id(raw).as_deref() == Some(provider))
         })
     })?;
     for field in ["apiKey", "api_key", "key"] {
@@ -836,37 +1317,104 @@ fn settings_secret_reference(settings: &Value, provider: &str) -> Option<String>
     None
 }
 
-/// Where a resolved provider key came from. Only a credential read from the CLI's own auth file
-/// (Command Code) carries `CliAuth`; user-configured keys (settings, keyring or environment) are
-/// always `User` and are never discarded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeySource {
-    CliAuth,
-    User,
+fn settings_secret_reference(settings: &Value, provider: &str) -> Option<String> {
+    settings_secret_reference_doc(settings.as_object()?, provider)
 }
 
-/// A resolved key together with its origin. The value is deliberately redacted from `Debug` and is
-/// never logged or serialized.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct ConfiguredKey {
-    pub value: String,
-    pub source: KeySource,
+/// Resolves the one credential for `provider` with the shared precedence: settings `{env:NAME}`
+/// reference, keyring `<provider>.key`, provider environment variable (`OPENCODE_API_KEY`,
+/// `COMMAND_CODE_API_KEY`, `FREELLMAPI_API_KEY`) and, only for Command Code, its CLI auth file
+/// (`~/.commandcode/auth.json`, `apiKey` or `token`). Never reuses another provider's slot.
+/// `None` means no `Authorization` header may be sent (never a placeholder). The value never
+/// leaves the HTTP/capability layer and is redacted from `Debug`.
+pub(crate) fn resolve_credential(
+    settings: &Value,
+    keyring: Option<&dyn Keyring>,
+    provider: &str,
+    sources: &KeySources,
+) -> Option<ResolvedCredential> {
+    resolve_credential_sources(settings, keyring, provider, sources)
 }
 
-impl std::fmt::Debug for ConfiguredKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConfiguredKey")
-            .field("value", &"[REDACTED]")
-            .field("source", &self.source)
-            .finish()
+fn resolve_credential_sources(
+    settings: &Value,
+    keyring: Option<&dyn Keyring>,
+    provider: &str,
+    sources: &KeySources,
+) -> Option<ResolvedCredential> {
+    let env = |name: &str| {
+        if sources.env_vars {
+            std::env::var(name).ok()
+        } else {
+            None
+        }
+    };
+    let cli_auth = |id: &str| cli_auth_key_for_sources(sources, id);
+    resolve_credential_with(settings, keyring, provider, &env, &cli_auth)
+}
+
+fn resolve_credential_with<F, G>(
+    settings: &Value,
+    keyring: Option<&dyn Keyring>,
+    provider: &str,
+    env: &F,
+    cli_auth: &G,
+) -> Option<ResolvedCredential>
+where
+    F: Fn(&str) -> Option<String>,
+    G: Fn(&str) -> Option<String>,
+{
+    resolve_credential_doc_with(
+        settings.as_object()?,
+        keyring,
+        provider,
+        env,
+        cli_auth,
+    )
+}
+
+fn resolve_credential_doc_with<F, G>(
+    doc: &serde_json::Map<String, Value>,
+    keyring: Option<&dyn Keyring>,
+    provider: &str,
+    env: &F,
+    cli_auth: &G,
+) -> Option<ResolvedCredential>
+where
+    F: Fn(&str) -> Option<String>,
+    G: Fn(&str) -> Option<String>,
+{
+    if let Some(value) = settings_secret_reference_doc(doc, provider)
+        .and_then(|raw| resolve_env_reference(&raw, env))
+    {
+        return Some(ResolvedCredential {
+            value,
+            source: CredentialSource::SettingsEnv,
+        });
     }
+    if let Some(value) = keyring
+        .and_then(|ring| ring.get(KEYRING_SERVICE, &provider_account(provider)).ok())
+        .flatten()
+        .and_then(|raw| resolve_secret_value(&raw, env))
+    {
+        return Some(ResolvedCredential {
+            value,
+            source: CredentialSource::Keyring,
+        });
+    }
+    if let Some(value) = provider_env_key_with(provider, env) {
+        return Some(ResolvedCredential {
+            value,
+            source: CredentialSource::Env,
+        });
+    }
+    cli_auth(provider).map(|value| ResolvedCredential {
+        value,
+        source: CredentialSource::CliAuth,
+    })
 }
 
-/// The API key configured for `provider`: `{env:NAME}` in settings, keyring slot, provider
-/// environment variable (`OPENCODE_API_KEY` / `COMMAND_CODE_API_KEY` / `FREELLMAPI_API_KEY`) and,
-/// only for Command Code, its CLI auth file (`~/.commandcode/auth.json`). OpenCode never reads
-/// `~/.local/share/opencode/auth.json`: that file is not a Console API key. `None` means no
-/// `Authorization` header may be sent (never a placeholder). Values never leave the HTTP layer.
+/// The API key configured for `provider` (compatibility wrapper over [`resolve_credential`]).
 pub(crate) fn configured_key(
     settings: &Value,
     keyring: Option<&dyn Keyring>,
@@ -889,13 +1437,12 @@ pub(crate) fn configured_key_for(
     )
 }
 
-/// Same as [`configured_key`] but keeps the origin (`CliAuth` vs user-configured). The chat layer
-/// uses this to decide whether an invalid credential may fall back to an anonymous request.
+/// Same as [`configured_key`] but keeps the non-secret origin.
 pub(crate) fn configured_key_with_source(
     settings: &Value,
     keyring: Option<&dyn Keyring>,
     provider: &str,
-) -> Option<ConfiguredKey> {
+) -> Option<ResolvedCredential> {
     configured_key_with_source_in(settings, keyring, provider, &KeySources::live())
 }
 
@@ -904,21 +1451,8 @@ pub(crate) fn configured_key_with_source_in(
     keyring: Option<&dyn Keyring>,
     provider: &str,
     sources: &KeySources,
-) -> Option<ConfiguredKey> {
-    let env = |name: &str| {
-        if sources.env_vars {
-            std::env::var(name).ok()
-        } else {
-            None
-        }
-    };
-    configured_key_sources(
-        settings,
-        keyring,
-        provider,
-        &env,
-        &|id| cli_auth_key_for_sources(sources, id),
-    )
+) -> Option<ResolvedCredential> {
+    resolve_credential(settings, keyring, provider, sources)
 }
 
 pub(crate) fn configured_key_with_sources(
@@ -932,47 +1466,6 @@ pub(crate) fn configured_key_with_sources(
 
 
 
-
-fn configured_key_sources<F, G>(
-    settings: &Value,
-    keyring: Option<&dyn Keyring>,
-    provider: &str,
-    env: &F,
-    cli_auth: &G,
-) -> Option<ConfiguredKey>
-where
-    F: Fn(&str) -> Option<String>,
-    G: Fn(&str) -> Option<String>,
-{
-    if let Some(value) = settings_secret_reference(settings, provider)
-        .and_then(|raw| resolve_env_reference(&raw, env))
-    {
-        return Some(ConfiguredKey {
-            value,
-            source: KeySource::User,
-        });
-    }
-    if let Some(value) = keyring
-        .and_then(|ring| ring.get(KEYRING_SERVICE, &provider_account(provider)).ok())
-        .flatten()
-        .and_then(|raw| resolve_secret_value(&raw, env))
-    {
-        return Some(ConfiguredKey {
-            value,
-            source: KeySource::User,
-        });
-    }
-    if let Some(value) = provider_env_key_with(provider, env) {
-        return Some(ConfiguredKey {
-            value,
-            source: KeySource::User,
-        });
-    }
-    cli_auth(provider).map(|value| ConfiguredKey {
-        value,
-        source: KeySource::CliAuth,
-    })
-}
 
 /// The `{env:NAME}` key from settings only, for callers that hold no keyring handle.
 pub(crate) fn env_configured_key(settings: &Value, provider: &str) -> Option<String> {
@@ -1295,11 +1788,20 @@ fn custom_name(doc: &serde_json::Map<String, Value>) -> String {
         .to_owned()
 }
 
+/// Whether a raw custom-provider id matches a built-in provider id (with or without the
+/// `custom:` prefix). Such entries are ignored as custom providers and never override built-in
+/// metadata.
+pub(crate) fn custom_id_matches_builtin(raw: &str) -> bool {
+    let raw = raw.trim();
+    let base = raw.strip_prefix("custom:").unwrap_or(raw).trim();
+    ada_llm::find(raw).is_some() || ada_llm::find(base).is_some()
+}
+
 /// Normalizes a user-defined provider id into `custom:<id>` and refuses blanks, built-in
 /// collisions and invalid id tokens.
 fn normalized_custom_id(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if raw.is_empty() || ada_llm::find(raw).is_some() {
+    if raw.is_empty() || raw == "custom:" || custom_id_matches_builtin(raw) {
         return None;
     }
     let id = if raw.starts_with("custom:") {
@@ -1307,13 +1809,18 @@ fn normalized_custom_id(raw: &str) -> Option<String> {
     } else {
         format!("custom:{raw}")
     };
-    if id == "custom:"
-        || ada_llm::find(&id).is_some()
-        || ada_domain::ProviderId::new(&id).is_err()
-    {
+    if ada_llm::find(&id).is_some() || ada_domain::ProviderId::new(&id).is_err() {
         return None;
     }
     Some(id)
+}
+
+/// Valid normalized `custom:<id>` for one `customProviders` settings entry.
+pub(crate) fn custom_provider_id_for_entry(entry: &Value) -> Option<String> {
+    entry
+        .get("id")
+        .and_then(Value::as_str)
+        .and_then(normalized_custom_id)
 }
 
 /// Valid `custom:<id>` identifiers declared in `settings.customProviders`, deduplicated in order.
@@ -1358,28 +1865,30 @@ pub(crate) fn custom_provider_rows(
         if !seen.insert(id.clone()) {
             continue;
         }
+        let fact = providers.credential_fact_for(doc, &id);
         let has_key = providers.has_key(&id);
         let has_key = (has_key == Some(true) || crate::providers::env_key_present(doc, &id)).then_some(true).or(has_key);
-        let available = provider_available(
-            doc,
-            &id,
-            has_key == Some(true),
-            catalog,
-            &|binary| providers.cli_ready_for(binary),
-        );
+        let available = fact.state != CredentialState::Rejected
+            && provider_available(
+                doc,
+                &id,
+                has_key == Some(true),
+                catalog,
+                &|binary| providers.cli_ready_for(binary),
+            );
         // Model ids only come from the real catalog of the provider (endpoint/detection cache).
         let detected = catalog.models_for(&id);
         let models = if available { detected } else { Vec::new() };
         let selected_model = providers.selected.model.trim();
         let default_model = if available
             && providers.selected.provider == id
-            && !selected_model.is_empty()
-            && models.iter().any(|model| model == selected_model)
+            && crate::pair::model_compatible(&id, selected_model, catalog)
         {
             selected_model.to_owned()
         } else {
             String::new()
         };
+        let open_catalog = crate::pair::is_open_catalog_provider(&id);
         let label = entry
             .get("name")
             .and_then(Value::as_str)
@@ -1389,21 +1898,7 @@ pub(crate) fn custom_provider_rows(
         let base_url = normalize_base_url(
             entry.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
         );
-        let efforts_list = strings(entry.get("efforts"));
-        let efforts = if efforts_list.is_empty() {
-            Value::Null
-        } else {
-            serde_json::json!(efforts_list)
-        };
         let context_tokens = entry.get("contextTokens").and_then(Value::as_u64);
-        let mut default_levels = if available && !default_model.is_empty() {
-            catalog.efforts_for(&id, &default_model)
-        } else {
-            Vec::new()
-        };
-        if default_levels.is_empty() && available && !default_model.is_empty() && !efforts_list.is_empty() {
-            default_levels = efforts_list.clone();
-        }
         let docs_url = entry
             .get("docsUrl")
             .and_then(Value::as_str)
@@ -1422,13 +1917,16 @@ pub(crate) fn custom_provider_rows(
             "models": models,
             "keyPlaceholder": "API key",
             "docsUrl": docs_url,
-            "efforts": efforts,
-            "effortSupported": !default_levels.is_empty(),
+            "efforts": Value::Null,
+            "effortSupported": false,
             "contextTokens": context_tokens,
             "billed": Value::Null,
             "sessionHeader": Value::Null,
             "hasKey": has_key,
+            "credentialSource": fact.source.as_str(),
+            "credentialState": fact.state.as_str(),
             "custom": true,
+            "openCatalog": open_catalog,
         }));
     }
     rows
@@ -1453,17 +1951,19 @@ pub(crate) fn plugin_provider_rows(
                 .get("baseUrl")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let fact = providers.credential_fact_for(doc, id);
             let raw_key = providers.has_key(id);
             let has_key = raw_key == Some(true)
                 || crate::providers::env_key_present(doc, id);
             let has_key_field = has_key.then_some(true).or(raw_key);
-            let available = provider_available(
-                doc,
-                id,
-                has_key,
-                catalog,
-                &|binary| providers.cli_ready_for(binary),
-            );
+            let available = fact.state != CredentialState::Rejected
+                && provider_available(
+                    doc,
+                    id,
+                    has_key,
+                    catalog,
+                    &|binary| providers.cli_ready_for(binary),
+                );
             // Plugin adapters have no live model catalog: never expose their declared manifest
             // ids in the picker. Only ids from a real detected catalog travel, when available.
             let models = if available {
@@ -1474,13 +1974,13 @@ pub(crate) fn plugin_provider_rows(
             let selected_model = providers.selected.model.trim();
             let default_model = if available
                 && providers.selected.provider == id
-                && !selected_model.is_empty()
-                && models.iter().any(|model| model == selected_model)
+                && crate::pair::model_compatible(id, selected_model, catalog)
             {
                 selected_model.to_owned()
             } else {
                 String::new()
             };
+            let open_catalog = crate::pair::is_open_catalog_provider(id);
             rows.push(serde_json::json!({
                 "id": id,
                 "label": label,
@@ -1494,13 +1994,16 @@ pub(crate) fn plugin_provider_rows(
                 "models": models,
                 "keyPlaceholder": "API key",
                 "docsUrl": "",
-                "efforts": [],
+                "efforts": Value::Null,
                 "effortSupported": false,
                 "contextTokens": Value::Null,
                 "billed": Value::Null,
                 "sessionHeader": Value::Null,
                 "hasKey": has_key_field,
+                "credentialSource": fact.source.as_str(),
+                "credentialState": fact.state.as_str(),
                 "pluginId": plugin.id,
+                "openCatalog": open_catalog,
             }));
         }
     }
@@ -1516,9 +2019,11 @@ fn custom_entry<'a>(
         .and_then(Value::as_array)?
         .iter()
         .find(|entry| {
-            entry.get("id").and_then(Value::as_str).is_some_and(|raw| {
-                raw.trim() == provider || normalized_custom_id(raw).as_deref() == Some(provider)
-            })
+            normalized_custom_id(entry.get("id").and_then(Value::as_str).unwrap_or(""))
+                .is_some()
+                && entry.get("id").and_then(Value::as_str).is_some_and(|raw| {
+                    raw.trim() == provider || normalized_custom_id(raw).as_deref() == Some(provider)
+                })
         })
 }
 
@@ -1600,7 +2105,6 @@ pub fn resolve_doc(settings: &serde_json::Map<String, Value>, provider: &str) ->
             key_required: preset.key_required,
             default_model,
             models,
-            efforts: Vec::new(),
             context_tokens: None,
             session_header: preset.session_header,
         });
@@ -1643,7 +2147,6 @@ pub fn resolve_doc(settings: &serde_json::Map<String, Value>, provider: &str) ->
         key_required: true,
         default_model,
         models,
-        efforts: strings(entry.get("efforts")),
         context_tokens: entry.get("contextTokens").and_then(Value::as_u64),
         session_header: None,
     })
@@ -1735,6 +2238,39 @@ pub fn validate_info_model(_info: &ProviderInfo, model: &str) -> Result<(), Comm
         return Err(input_error("model", "model is too long"));
     }
     Ok(())
+}
+
+/// Shared `(provider, model)` refusal over the one pair rule in [`crate::pair`]. A blank model is
+/// left to the caller's own "model is required" check.
+pub(crate) fn pair_refusal(
+    provider: &str,
+    model: &str,
+    catalog: &crate::models::ModelCatalog,
+) -> Option<&'static str> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if model.chars().count() > crate::pair::MODEL_MAX_CHARS {
+        return Some("model is too long");
+    }
+    if !crate::pair::model_compatible(provider, model, catalog) {
+        return Some("model is not in the provider's catalog");
+    }
+    None
+}
+
+/// Heals one stored `(provider, model)` pair against the current catalog: keeps the resolved
+/// provider id and clears an incompatible model. `None` for an unknown provider.
+pub(crate) fn effective_pair(
+    settings: &Value,
+    provider: &str,
+    model: &str,
+    catalog: &crate::models::ModelCatalog,
+) -> Option<(String, String)> {
+    let info = resolve(settings, provider)?;
+    let healed = crate::pair::compatible_model(&info.id, model, catalog);
+    Some((info.id, healed))
 }
 
 // No Serialize or secret-bearing Debug output on command input.

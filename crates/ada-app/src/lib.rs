@@ -46,6 +46,7 @@ mod nsh;
 pub mod open_url;
 pub mod openui;
 mod overrides;
+pub mod pair;
 pub mod panel;
 pub mod patch;
 pub mod pdf;

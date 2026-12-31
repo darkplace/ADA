@@ -8,12 +8,15 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ada_domain::{Event, EventDraft, Message, Project, Task, TaskId, TaskState};
+use ada_domain::{
+    Event, EventDraft, Message, Project, Task, TaskGoal, TaskGoalStatus, TaskId, TaskState,
+};
 use ada_store::{Store, StoreError};
 use serde::Deserialize;
 
 use crate::commands::{
     CommandError, Env, Outcome, TASK_CANCEL, TASK_DELETE, TASK_EXPORT, TASK_RETRY,
+    append_goal_event,
 };
 
 /// The one field every task action takes.
@@ -135,11 +138,29 @@ pub fn cancel(store: &Store, env: &Env<'_>, input: TaskRef) -> Result<Outcome, C
 }
 
 /// A new `pending` task with the request, provider, model, target and permission mode of the
-/// stored one. Anything that belongs to the run (result, error, counters, goal, grants) starts
-/// empty, and the new task is not pinned, archived or in work. The id of the new task is the
-/// outcome id.
+/// stored one. Anything that belongs to the run (result, error, counters, grants) starts empty,
+/// and the new task is not pinned, archived or in work. A stored goal keeps its objective, budget
+/// and turn limit with a fresh active run state and a new id; a task without a goal stays without
+/// one. The id of the new task is the outcome id.
 pub fn retry(store: &Store, env: &Env<'_>, input: TaskRef) -> Result<Outcome, CommandError> {
     let old = load_task(store, &input.id)?;
+    let goal = old.goal.as_ref().map(|old| TaskGoal {
+        id: format!("goal-{}", env.id),
+        objective: old.objective.clone(),
+        status: TaskGoalStatus::Active,
+        token_budget: old.token_budget,
+        baseline_tokens: 0,
+        tokens_used: 0,
+        turns_used: 0,
+        max_turns: old.max_turns,
+        fail_streak: 0,
+        status_reason: String::new(),
+        auto_continue: old.auto_continue,
+        paused_for_permission: false,
+        created_at: env.now_ms,
+        updated_at: env.now_ms,
+        last_audit: None,
+    });
     let mut task = Task {
         id: TaskId::new(env.id.clone())?,
         project_id: old.project_id.clone(),
@@ -153,7 +174,7 @@ pub fn retry(store: &Store, env: &Env<'_>, input: TaskRef) -> Result<Outcome, Co
         permission_mode: old.permission_mode,
         target_kind: old.target_kind,
         target_path: old.target_path.clone(),
-        goal: None,
+        goal,
         in_work: false,
         pinned: false,
         archived: false,
@@ -171,6 +192,9 @@ pub fn retry(store: &Store, env: &Env<'_>, input: TaskRef) -> Result<Outcome, Co
     task.title = task.effective_title();
     task.validate()?;
     store.tasks().insert(&task)?;
+    if let Some(goal) = &task.goal {
+        append_goal_event(store, &task.id, env.now_ms, "goal.set", goal)?;
+    }
     Ok(outcome(TASK_RETRY, &task))
 }
 

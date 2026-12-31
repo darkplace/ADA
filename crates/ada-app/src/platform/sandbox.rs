@@ -740,6 +740,101 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
+/// Packaged/system ADA tools roots per OS. These are absolute system locations, never a user
+/// home guess; only roots that actually exist are exposed to the sandbox.
+pub fn packaged_ada_tools_roots(os: TargetOs) -> Vec<PathBuf> {
+    match os {
+        TargetOs::Windows => vec![
+            PathBuf::from(r"C:\Data\ADA\tools"),
+            PathBuf::from(r"C:\ProgramData\ADA\tools"),
+        ],
+        TargetOs::Linux | TargetOs::MacOs | TargetOs::Other => vec![
+            PathBuf::from("/opt/ada/tools"),
+            PathBuf::from("/data/tools"),
+        ],
+    }
+}
+
+/// Derive ADA tools roots from real runtime paths resolved by the caller: the current ADA data
+/// directory's `tools` folder, the Windows user-local `%LOCALAPPDATA%\ADA\tools` and
+/// `%LOCALAPPDATA%\ADA\npm` folders (Windows only), and the packaged system roots. Never derives
+/// a hardcoded user home.
+pub fn ada_tools_roots_for(
+    os: TargetOs,
+    data_dir: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(data) = data_dir.filter(|path| !path.as_os_str().is_empty()) {
+        push_unique(&mut roots, data.join("tools"));
+    }
+    if os == TargetOs::Windows
+        && let Some(local) = local_appdata.filter(|path| !path.as_os_str().is_empty())
+    {
+        push_unique(&mut roots, local.join("ADA").join("tools"));
+        push_unique(&mut roots, local.join("ADA").join("npm"));
+    }
+    for root in packaged_ada_tools_roots(os) {
+        push_unique(&mut roots, root);
+    }
+    roots
+}
+
+/// The ADA data folder for a tool runtime's `run-home` (its parent), when the caller follows the
+/// `<data>/run-home` layout.
+pub(crate) fn data_dir_for_run_home(run_home: &Path) -> Option<&Path> {
+    let name = run_home.file_name()?;
+    (name == OsStr::new("run-home") || name == OsStr::new("run-scratch"))
+        .then(|| run_home.parent())
+        .flatten()
+}
+
+/// Current-OS tools roots for an already resolved data directory.
+pub(crate) fn current_ada_tools_roots_for_data_dir(data_dir: Option<&Path>) -> Vec<PathBuf> {
+    let os = TargetOs::current();
+    let local = (os == TargetOs::Windows)
+        .then(crate::platform::dirs::cache_dir)
+        .flatten();
+    ada_tools_roots_for(os, data_dir, local.as_deref())
+}
+
+/// Existing tools roots that are safe to bind or grant read-only: absolute directories, never the
+/// data directory itself or an ancestor of it, never the host root.
+pub(crate) fn existing_safe_tools_roots(
+    roots: &[PathBuf],
+    data_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let data_canonical = data_dir
+        .map(|data| data.canonicalize().unwrap_or_else(|_| data.to_path_buf()));
+    let mut existing = Vec::new();
+    for root in roots {
+        if !root.is_absolute() || !root.is_dir() {
+            continue;
+        }
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        if canonical.parent().is_none() {
+            continue;
+        }
+        if let Some(data) = &data_canonical
+            && (canonical == *data || data.starts_with(&canonical))
+        {
+            continue;
+        }
+        push_unique(&mut existing, root.clone());
+    }
+    existing
+}
+
+/// Existing tools roots for the current runtime, deriving the data directory from the run-home
+/// parent when present or from `ada_store::data_dir_from_env()` otherwise.
+pub(crate) fn existing_ada_tools_roots_for_home(run_home: &Path) -> Vec<PathBuf> {
+    let data_dir = data_dir_for_run_home(run_home)
+        .map(Path::to_path_buf)
+        .or_else(|| ada_store::data_dir_from_env().ok());
+    let roots = current_ada_tools_roots_for_data_dir(data_dir.as_deref());
+    existing_safe_tools_roots(&roots, data_dir.as_deref())
+}
+
 /// Runtime/system locations readable inside every macOS profile: no host root, no host home.
 pub const MACOS_RUNTIME_READ_ONLY: &[&str] = &[
     "/usr",
@@ -758,6 +853,17 @@ pub const MACOS_RUNTIME_READ_ONLY: &[&str] = &[
 /// allowances; the real home is never allowed broadly and is explicitly denied when it does not
 /// contain an allowed workspace path.
 pub fn macos_profile(spec: &SandboxSpec) -> Result<String, String> {
+    let tools_roots = existing_ada_tools_roots_for_home(&spec.run_home);
+    macos_profile_with_tools_roots(spec, &tools_roots)
+}
+
+/// [`macos_profile`] with an explicit tools-root list (pure tests inject their own roots). Tools
+/// roots are read-only/executable: they are added to the file-read allowances and never to the
+/// write allowances.
+pub fn macos_profile_with_tools_roots(
+    spec: &SandboxSpec,
+    tools_roots: &[PathBuf],
+) -> Result<String, String> {
     let root = canonical_or_raw(&spec.root);
     let run_home = canonical_or_raw(&spec.run_home);
     let mut read_paths: Vec<PathBuf> = Vec::new();
@@ -770,6 +876,9 @@ pub fn macos_profile(spec: &SandboxSpec) -> Result<String, String> {
         push_unique(&mut read_paths, canonical_or_raw(source));
     }
     for path in &spec.extra_read_only {
+        push_unique(&mut read_paths, canonical_or_raw(path));
+    }
+    for path in tools_roots {
         push_unique(&mut read_paths, canonical_or_raw(path));
     }
     push_unique(&mut read_paths, canonical_or_raw(&spec.executable));
@@ -975,6 +1084,26 @@ pub fn windows_confinement_plan(
     system: &WindowsSystemPaths,
     resolve_final: impl Fn(&Path) -> Result<PathBuf, String>,
 ) -> Result<WindowsConfinementPlan, String> {
+    let tools_roots = existing_ada_tools_roots_for_home(&spec.run_home);
+    windows_confinement_plan_with_tools_roots(
+        spec,
+        mechanism,
+        system,
+        &tools_roots,
+        resolve_final,
+    )
+}
+
+/// [`windows_confinement_plan`] with an explicit tools-root list (pure tests inject their own
+/// roots). Tools roots get read/execute ACEs for the ephemeral SID and are never writable; the
+/// rest of the ADA data directory gets no ACE.
+pub fn windows_confinement_plan_with_tools_roots(
+    spec: &SandboxSpec,
+    mechanism: WindowsMechanism,
+    system: &WindowsSystemPaths,
+    tools_roots: &[PathBuf],
+    resolve_final: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> Result<WindowsConfinementPlan, String> {
     let windows_dir = system.windows_dir.as_deref();
     let system_dir = system.system_dir.as_deref();
     let host_home = spec.host_home.as_deref().or(system.host_home.as_deref());
@@ -1029,6 +1158,19 @@ pub fn windows_confinement_plan(
         }
         Ok(checked)
     };
+    let check_tools_root = |path: &Path, label: &str| -> Result<PathBuf, String> {
+        let checked = check_base(path, label)?;
+        if let Some(home) = host_home
+            && windows_path_is_within(&checked, home)
+        {
+            // Granting the home itself or an ancestor of it would expose the whole profile; a
+            // narrow directory below the home (Windows `%LOCALAPPDATA%\ADA\tools`) is allowed.
+            return Err(format!(
+                "Windows sandbox refused: {label} grants broad access to the real home"
+            ));
+        }
+        Ok(checked)
+    };
 
     // The workspace is always validated against roots/system, whether writable or read-only.
     let root = check_base(&spec.root, "the workspace")?;
@@ -1072,6 +1214,12 @@ pub fn windows_confinement_plan(
         push_unique(
             &mut read_only,
             check_read_only(path, "an extra read-only mount")?,
+        );
+    }
+    for path in tools_roots {
+        push_unique(
+            &mut read_only,
+            check_tools_root(path, "an ADA tools root")?,
         );
     }
     push_unique(
@@ -1932,16 +2080,11 @@ pub fn sensitive_shell_tokens(os: TargetOs) -> &'static [&'static str] {
         TargetOs::Linux => &[
             "/proc",
             "/sys",
-            "/tmp/.x11-unix",
-            "/tmp/.xim-unix",
-            "/tmp/.ice-unix",
-            "/tmp/.font-unix",
             ".config/ada",
             "ada.db",
         ],
         TargetOs::MacOs => &[
             "/proc",
-            "/tmp/.x11-unix",
             ".config/ada",
             "library/application support/ada",
             "ada.db",
@@ -1956,7 +2099,6 @@ pub fn sensitive_shell_tokens(os: TargetOs) -> &'static [&'static str] {
         ],
         TargetOs::Other => &[
             "/proc",
-            "/tmp/.x11-unix",
             ".config/ada",
             "userprofile",
             "appdata",
@@ -1979,6 +2121,124 @@ pub fn dangerous_root_prefixes(os: TargetOs) -> &'static [&'static str] {
             "/root", "/proc", "/sys",
         ],
     }
+}
+
+/// Normalizes a shell path token for dangerous-target comparison: backslashes become forward
+/// slashes and duplicate separators collapse. `..` stays untouched; traversal remains the
+/// sandbox's responsibility.
+fn normalize_shell_target(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut last_separator = false;
+    for ch in token.chars() {
+        let lower = ch.to_ascii_lowercase();
+        let normalized = if lower == '\\' { '/' } else { lower };
+        if normalized == '/' {
+            if last_separator {
+                continue;
+            }
+            last_separator = true;
+        } else {
+            last_separator = false;
+        }
+        out.push(normalized);
+    }
+    out
+}
+
+fn strip_windows_drive_root(normalized: &str) -> Option<&str> {
+    let bytes = normalized.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_lowercase() && bytes[1] == b':')
+        .then(|| &normalized[2..])
+}
+
+fn target_components(rest: &str) -> Vec<&str> {
+    rest.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+fn home_family_dangerous(components: &[&str]) -> bool {
+    // `/home`, `/home/*`, `/home/<user>` and `/home/<user>/*` (and `/Users`/`/users`
+    // equivalents) are protected; deeper descendants are ordinary sandboxed project work.
+    if components.len() < 2 {
+        return true;
+    }
+    let user = components[1];
+    if user == "*"
+        || user == ".."
+        || user.chars().any(|c| matches!(c, '*' | '?' | '['))
+    {
+        return true;
+    }
+    if components.len() == 2 {
+        return true;
+    }
+    if components.iter().any(|component| *component == "..") {
+        return true;
+    }
+    components[2] == "*"
+}
+
+fn protected_system_trees(os: TargetOs) -> &'static [&'static str] {
+    match os {
+        TargetOs::Windows => &[
+            "windows",
+            "program files",
+            "program files (x86)",
+            "programdata",
+            "system32",
+            "proc",
+            "sys",
+            "userprofile",
+            "appdata",
+        ],
+        TargetOs::MacOs => &[
+            "etc", "usr", "bin", "sbin", "lib", "var", "boot", "dev", "proc", "sys", "root",
+            "system", "library", "applications", "private", "volumes",
+        ],
+        TargetOs::Linux => &[
+            "etc", "usr", "bin", "sbin", "lib", "var", "boot", "dev", "proc", "sys", "root",
+        ],
+        TargetOs::Other => &[
+            "etc", "usr", "bin", "sbin", "lib", "var", "boot", "dev", "proc", "sys", "root",
+            "system", "library", "applications", "private", "volumes", "windows",
+            "program files", "program files (x86)", "programdata", "system32", "userprofile",
+            "appdata",
+        ],
+    }
+}
+
+/// True when a shell token targets a protected root, a user's home directory itself, or a glob
+/// covering one. Deeper descendants inside home directories (projects, worktrees, builds) are
+/// allowed; system trees keep their whole subtrees protected. The token is compared
+/// case-insensitively with normalized separators.
+pub fn is_dangerous_destructive_target(token: &str, os: TargetOs) -> bool {
+    let normalized = normalize_shell_target(token);
+    if normalized.is_empty() {
+        return false;
+    }
+    let components: Vec<&str> = if let Some(rest) = strip_windows_drive_root(&normalized) {
+        let rest = rest.strip_prefix('/').unwrap_or(rest);
+        if rest.is_empty() {
+            return true;
+        }
+        target_components(rest)
+    } else if let Some(rest) = normalized.strip_prefix('/') {
+        if rest.is_empty() {
+            return true;
+        }
+        target_components(rest)
+    } else {
+        return false;
+    };
+    let Some(first) = components.first().copied() else {
+        return true;
+    };
+    if first == "*" {
+        return true;
+    }
+    if first == "home" || first == "users" {
+        return home_family_dangerous(&components);
+    }
+    protected_system_trees(os).contains(&first)
 }
 
 /// Host system/session paths that a harness mount may never expose. Includes the Linux session

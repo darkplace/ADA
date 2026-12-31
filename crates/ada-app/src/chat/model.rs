@@ -22,7 +22,7 @@ pub(crate) struct Plan {
     pub base_url: String,
     pub api_key: Option<String>,
     /// Where `api_key` came from (metadata only: no anonymous retry exists for user keys).
-    pub key_source: Option<crate::providers::KeySource>,
+    pub key_source: Option<crate::providers::CredentialSource>,
     pub model: String,
     /// Classified free-model flag from the provider catalog metadata only. OpenCode free models
     /// are CLI-routed-only and never run through a plain HTTP completion.
@@ -80,15 +80,14 @@ pub(crate) fn plan(
     if info.id == "opencode" && free {
         return Err(ChatError::OpenCodeCliOnly);
     }
-    let configured =
-        crate::providers::configured_key_with_source(settings, Some(keyring), &info.id);
+    let configured = crate::providers::configured_key_with_source(settings, Some(keyring), &info.id);
     let key_source = configured.as_ref().map(|key| key.source);
     let api_key = configured.map(|key| key.value);
     let key_required = info.key_required || (info.id == "opencode" && !free);
     if key_required && api_key.is_none() {
         return Err(ChatError::MissingKey);
     }
-    let efforts = catalog.declared_efforts(&info.id, model, &info.efforts);
+    let efforts = catalog.declared_efforts(&info.id, model);
     Ok(Plan {
         provider: info.id,
         base_url: info.base_url,

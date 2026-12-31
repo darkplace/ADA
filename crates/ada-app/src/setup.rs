@@ -64,6 +64,7 @@ fn pending_in(
     plugin_providers: &[String],
 ) -> Vec<(&'static str, &'static str)> {
     let mut pending = Vec::new();
+    let selection = &crate::pair::effective_selection_pair(selection, catalog);
     if text(doc, "language").is_empty() || text(doc, "theme").is_empty() {
         pending.push(("preferences", "language and theme are required"));
     }
@@ -191,8 +192,9 @@ fn complete_with_cli(
     plugin_providers: &[String],
     cli_ready: &dyn Fn(&str) -> bool,
 ) -> Result<(Outcome, Map<String, Value>), CommandError> {
+    let healed_selection = crate::pair::effective_selection_pair(selection, catalog);
     let Value::Object(mut doc) =
-        crate::settings::effective(&crate::settings::load(store)?.doc, selection)
+        crate::settings::effective(&crate::settings::load(store)?.doc, &healed_selection)
     else {
         unreachable!("effective() is an object");
     };

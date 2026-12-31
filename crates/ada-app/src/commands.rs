@@ -14,9 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ada_domain::{
-    Goal, OrchestratorChoice, OrchestratorEffort, PermissionMode, Project, ProjectId, ProjectKind,
-    ProviderId, SpecialistChoice, SpecialistEffort, SpecialistRuntime, TargetKind, Task, TaskGoal,
-    TaskGoalStatus, TaskId, TaskState, ValidationError,
+    EventDraft, Goal, OrchestratorChoice, OrchestratorEffort, PermissionMode, Project, ProjectId,
+    ProjectKind, ProviderId, SpecialistChoice, SpecialistEffort, SpecialistRuntime, TargetKind,
+    Task, TaskGoal, TaskGoalStatus, TaskId, TaskState, ValidationError,
 };
 use ada_store::{Store, StoreError};
 use serde::{Deserialize, Deserializer};
@@ -126,6 +126,21 @@ impl CommandError {
     }
 }
 
+/// Shared pair refusal (`pair_refusal` over the one `pair` rule), reported on the `model` field.
+fn validate_pair(
+    provider: &str,
+    model: &str,
+    catalog: &crate::models::ModelCatalog,
+) -> Result<(), CommandError> {
+    if let Some(refusal) = crate::providers::pair_refusal(provider, model, catalog) {
+        return Err(CommandError::Input {
+            field: "model",
+            message: refusal.into(),
+        });
+    }
+    Ok(())
+}
+
 fn validation_field(error: &ValidationError) -> Option<&'static str> {
     Some(match error {
         ValidationError::EmptyField { field } | ValidationError::FieldTooLong { field, .. } => {
@@ -199,7 +214,8 @@ pub struct ProjectCreate {
     pub target_kind: TargetKind,
     #[serde(skip_deserializing)]
     pub source_root: String,
-    /// `None` (or blank) means `<data dir>/projects/<id>`.
+    /// `None` (or blank) means `<home>/ADA-Projects/<project-slug>`, or `<data dir>/projects/<id>` when
+    /// no home directory can be resolved.
     #[serde(default)]
     pub folder: Option<String>,
     /// The folder is created only when this is true, and then it must not exist yet.
@@ -267,8 +283,8 @@ pub struct ProjectEdit {
     pub target_path: Option<String>,
 }
 
-/// The goal a task is born with (Run as goal). The turn limit is not here: it comes from the
-/// `goalMaxTurns` setting, and the run counters start at zero.
+/// An explicit goal to create. The turn limit is not here: it comes from the `goalMaxTurns`
+/// setting, and the run counters start at zero.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GoalCreate {
@@ -300,7 +316,7 @@ pub struct TaskCreate {
     pub in_work: bool,
     pub pinned: bool,
     pub archived: bool,
-    /// Absent or `null`: the task is born without a goal.
+    /// Absent or `null`: the host derives an active goal from the trimmed request.
     #[serde(default)]
     pub goal: Option<GoalCreate>,
 }
@@ -546,10 +562,78 @@ pub fn execute(store: &Store, env: &Env<'_>, command: Command) -> Result<Outcome
     }
 }
 
+/// The longest project slug derived from a project name, in characters.
+const PROJECT_SLUG_MAX: usize = 48;
+
+/// Builds the folder-safe slug used for a new project's default folder. Lowercases the trimmed
+/// name, keeps Unicode alphanumerics, collapses every other run into `-`, trims separators,
+/// bounds the length and falls back to the project id when nothing usable remains.
+fn project_slug(name: &str, id: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.trim().chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    let bounded: String = trimmed.chars().take(PROJECT_SLUG_MAX).collect();
+    let bounded = bounded.trim_end_matches('-');
+    if bounded.is_empty() {
+        id.to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
+/// Picks the folder for a project created with a blank folder: `<home>/ADA-Projects/<slug>`,
+/// with a
+/// deterministic `-2`, `-3`, ... suffix when the slug already exists so an existing folder is
+/// never adopted or modified. Without a home it keeps the data-directory fallback.
+fn default_project_folder(
+    home: Option<&Path>,
+    data_dir: &Path,
+    id: &str,
+    name: &str,
+) -> PathBuf {
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return data_dir.join("projects").join(id);
+    };
+    let parent = home.join("ADA-Projects");
+    let slug = project_slug(name, id);
+    let candidate = parent.join(&slug);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let sibling = parent.join(format!("{slug}-{suffix}"));
+        if !sibling.exists() {
+            return sibling;
+        }
+        suffix += 1;
+    }
+}
+
 fn create_project(
     store: &Store,
     env: &Env<'_>,
     input: ProjectCreate,
+) -> Result<Outcome, CommandError> {
+    create_project_in(
+        store,
+        env,
+        input,
+        crate::platform::dirs::home_dir().as_deref(),
+    )
+}
+
+fn create_project_in(
+    store: &Store,
+    env: &Env<'_>,
+    input: ProjectCreate,
+    home: Option<&Path>,
 ) -> Result<Outcome, CommandError> {
     let id = ProjectId::new(env.id.clone())?;
     // The legacy `projects.adopt` fills a new project from Settings, effort included
@@ -622,8 +706,9 @@ fn create_project(
                 input.orchestrator_effort.unwrap_or(default_effort),
             )
         };
+    validate_pair(provider.as_str(), &model, &catalog)?;
     let folder = match input.folder.as_deref().map(str::trim) {
-        None | Some("") => env.data_dir.join("projects").join(id.as_str()),
+        None | Some("") => default_project_folder(home, env.data_dir, id.as_str(), &input.name),
         Some(custom) => PathBuf::from(custom),
     };
     if !folder.is_absolute() {
@@ -1005,9 +1090,11 @@ fn save_project(store: &Store, env: &Env<'_>, input: ProjectEdit) -> Result<Outc
                 Some(&catalog),
             )?;
             let primary = &chain[0];
-            if primary.runtime.is_none() {
-                project.provider = primary.provider.clone();
-            }
+            project.provider = if primary.runtime.is_some() {
+                input.provider.clone()
+            } else {
+                primary.provider.clone()
+            };
             project.model = primary.model.trim().to_owned();
             project.orchestrator_effort = primary
                 .effort
@@ -1017,7 +1104,7 @@ fn save_project(store: &Store, env: &Env<'_>, input: ProjectEdit) -> Result<Outc
         }
         Some(_) => {
             project.orchestrator_chain.clear();
-            project.provider = input.provider;
+            project.provider = input.provider.clone();
             project.model = new_model;
             if let Some(effort) = input.orchestrator_effort {
                 project.orchestrator_effort = effort;
@@ -1029,7 +1116,7 @@ fn save_project(store: &Store, env: &Env<'_>, input: ProjectEdit) -> Result<Outc
                 || input
                     .orchestrator_effort
                     .is_some_and(|effort| effort != project.orchestrator_effort);
-            project.provider = input.provider;
+            project.provider = input.provider.clone();
             project.model = new_model;
             if let Some(effort) = input.orchestrator_effort {
                 project.orchestrator_effort = effort;
@@ -1043,6 +1130,7 @@ fn save_project(store: &Store, env: &Env<'_>, input: ProjectEdit) -> Result<Outc
             }
         }
     }
+    validate_pair(project.provider.as_str(), &project.model, &catalog)?;
     if let Some(rotate) = input.orchestrator_rotate {
         project.orchestrator_rotate = rotate;
     }
@@ -1265,6 +1353,23 @@ fn new_goal(store: &Store, env: &Env<'_>, input: GoalCreate) -> Result<TaskGoal,
     })
 }
 
+pub(crate) fn append_goal_event(
+    store: &Store,
+    task_id: &TaskId,
+    at: i64,
+    kind: &str,
+    goal: &TaskGoal,
+) -> Result<(), CommandError> {
+    store.events().append(&EventDraft {
+        task_id: task_id.clone(),
+        at,
+        kind: kind.to_owned(),
+        summary: goal.objective.clone(),
+        payload: serde_json::json!({ "goal": goal }),
+    })?;
+    Ok(())
+}
+
 fn create_task(store: &Store, env: &Env<'_>, input: TaskCreate) -> Result<Outcome, CommandError> {
     if input.permission_mode.effective() == PermissionMode::Auto && !input.confirm_auto {
         return Err(CommandError::Rejected(
@@ -1274,6 +1379,9 @@ fn create_task(store: &Store, env: &Env<'_>, input: TaskCreate) -> Result<Outcom
     let project = load_project(store, &input.project_id)?;
     let task = prepare_task(store, env, &project, input)?;
     store.tasks().insert(&task)?;
+    if let Some(goal) = &task.goal {
+        append_goal_event(store, &task.id, env.now_ms, "goal.set", goal)?;
+    }
     let folder = project.folder.trim();
     if !folder.is_empty() {
         let _ = crate::task_plan::seed_from_spec(store, &task.id, Path::new(folder));
@@ -1287,19 +1395,33 @@ pub(crate) fn prepare_task(
     project: &Project,
     input: TaskCreate,
 ) -> Result<Task, CommandError> {
-    let goal = input
-        .goal
-        .map(|goal| new_goal(store, env, goal))
-        .transpose()?;
-    let model = match input.model.trim() {
-        "" => project.model.clone(),
-        own => own.to_owned(),
+    let request = input.request.trim().to_owned();
+    let goal = match input.goal {
+        Some(goal) => Some(new_goal(store, env, goal)?),
+        // A blank request has no goal to derive; the task validation reports the request field.
+        None if request.is_empty() => None,
+        None => Some(new_goal(
+            store,
+            env,
+            GoalCreate {
+                objective: request.clone(),
+                token_budget: 0,
+            },
+        )?),
     };
+    let model = input.model.trim().to_owned();
+    let resolved_provider = input
+        .provider
+        .as_ref()
+        .map(|provider| provider.as_str())
+        .unwrap_or(project.provider.as_str());
+    let catalog = crate::models::ModelCatalog::for_store(store);
+    validate_pair(resolved_provider, &model, &catalog)?;
     let mut task = Task {
         id: TaskId::new(env.id.clone())?,
         project_id: project.id.clone(),
         title: input.title.trim().to_owned(),
-        request: input.request.trim().to_owned(),
+        request,
         state: TaskState::Pending,
         source_root: project.source_root.clone(),
         model,
@@ -1339,6 +1461,13 @@ fn task_outcome(task: &Task) -> Outcome {
         created_folder: None,
         path: None,
     }
+}
+
+fn goal_matches_edit(goal: &TaskGoal, objective: &str, edit: &GoalEdit) -> bool {
+    goal.objective == objective
+        && goal.token_budget == edit.token_budget
+        && goal.max_turns == edit.max_turns
+        && goal.status == edit.status
 }
 
 /// The goal after an edit. An existing goal keeps its id, run counters, audit and start time; a new
@@ -1406,11 +1535,40 @@ fn save_task(store: &Store, env: &Env<'_>, input: TaskEdit) -> Result<Outcome, C
             }
         }
     }
-    if let Some(provider) = input.provider {
-        task.provider = provider;
+    let catalog = crate::models::ModelCatalog::for_store(store);
+    let project = store.projects().get(&task.project_id)?;
+    let provider_changed = match &input.provider {
+        Some(next) => next != &task.provider,
+        None => false,
+    };
+    if let Some(provider) = &input.provider {
+        task.provider = provider.clone();
     }
-    if let Some(model) = &input.model {
-        task.model = model.trim().to_owned();
+    let project_provider = project
+        .as_ref()
+        .map(|project| project.provider.as_str())
+        .unwrap_or("");
+    let resolved_provider = task
+        .provider
+        .as_ref()
+        .map(|provider| provider.as_str())
+        .filter(|provider| !provider.trim().is_empty())
+        .unwrap_or(project_provider);
+    let explicit_model = input
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty());
+    if let Some(model) = explicit_model {
+        validate_pair(resolved_provider, model, &catalog)?;
+        task.model = model.to_owned();
+    } else if input.model.is_some() || provider_changed {
+        task.model.clear();
+    } else if input.provider.is_some()
+        && !task.model.trim().is_empty()
+        && !crate::pair::model_compatible(resolved_provider, &task.model, &catalog)
+    {
+        task.model.clear();
     }
     if let Some(mode) = next_mode {
         task.permission_mode = mode;
@@ -1427,17 +1585,54 @@ fn save_task(store: &Store, env: &Env<'_>, input: TaskEdit) -> Result<Outcome, C
     if let Some(value) = input.archived {
         task.archived = value;
     }
-    let previous_goal = task.goal.as_ref().map(|goal| goal.objective.clone());
-    let goal_was_set = matches!(&input.goal, Some(Some(_)));
-    match input.goal {
-        Some(Some(goal)) => task.goal = Some(apply_goal(&task, env, goal)),
-        Some(None) => task.goal = None,
-        None => {}
+    enum GoalChange {
+        Set(TaskGoal),
+        Updated(TaskGoal),
+        Cleared(TaskGoal),
     }
-    let goal_changed = goal_was_set
-        && task.goal.as_ref().map(|goal| goal.objective.as_str()) != previous_goal.as_deref();
+    let goal_change = match input.goal {
+        None => None,
+        Some(None) => match task.goal.clone() {
+            Some(previous) => {
+                task.goal = None;
+                Some(GoalChange::Cleared(previous))
+            }
+            None => None,
+        },
+        Some(Some(edit)) => {
+            let objective = edit.objective.trim().to_owned();
+            match &task.goal {
+                Some(current) if goal_matches_edit(current, &objective, &edit) => None,
+                Some(_) => {
+                    let next = apply_goal(&task, env, edit);
+                    task.goal = Some(next.clone());
+                    Some(GoalChange::Updated(next))
+                }
+                None => {
+                    let next = apply_goal(&task, env, edit);
+                    task.goal = Some(next.clone());
+                    Some(GoalChange::Set(next))
+                }
+            }
+        }
+    };
     task.updated_at = env.now_ms.max(task.created_at);
     let saved = store.tasks().update(&task)?;
+    let goal_changed = match &goal_change {
+        Some(GoalChange::Set(goal)) => {
+            append_goal_event(store, &saved.id, env.now_ms, "goal.set", goal)?;
+            true
+        }
+        Some(GoalChange::Updated(goal)) => {
+            append_goal_event(store, &saved.id, env.now_ms, "goal.updated", goal)?;
+            true
+        }
+        Some(GoalChange::Cleared(goal)) => {
+            append_goal_event(store, &saved.id, env.now_ms, "goal.cleared", goal)?;
+            false
+        }
+        None => false,
+    };
     if goal_changed && !crate::task_plan::has_plan(store, &saved.id) {
         if let Ok(Some(project)) = store.projects().get(&saved.project_id) {
             let folder = project.folder.trim();

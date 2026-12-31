@@ -1,6 +1,6 @@
 import { effect, host, signal, untracked } from "nsh";
 import { currentTask, isTurning, taskSaveBody } from "./chat";
-import { addMutationHandler, clearPendingAgent, dismissNotice, go, notice, openTaskView, removeTaskTab, saveSettings, screen, selectedTaskId, setPendingAgent, settings, snapshot, t } from "./store";
+import { addMutationHandler, clearPendingAgent, dismissNotice, go, notice, openTaskView, pairForDisplay, removeTaskTab, saveSettings, screen, selectedTaskId, setPendingAgent, settings, snapshot, t } from "./store";
 import type { Mutation } from "./types";
 
 // The header actions and the goal of the open task. The views only collect the request and post it;
@@ -58,10 +58,11 @@ export function setTaskAgent(provider: string, model: string): void {
   const task = currentTask();
   if (task === null || isTurning(task.id)) return;
   taskActionError.set(null);
+  const pair = pairForDisplay(provider, model);
   try {
-    host.post("ada.task.save", taskSaveBody(task, { provider, model }));
+    host.post("ada.task.save", taskSaveBody(task, pair));
     agentSaving.add(task.id);
-    setPendingAgent("task", task.id, provider, model);
+    setPendingAgent("task", task.id, pair.provider, pair.model);
   } catch {
     clearPendingAgent("task", task.id);
     taskActionError.set(t("work.error"));
@@ -393,6 +394,7 @@ addMutationHandler((result) => {
       return false;
     }
     if (agentSaving.size > 0) {
+      for (const id of agentSaving) clearPendingAgent("task", id);
       agentSaving.clear();
       taskActionError.set(result.error !== "" ? result.error : t("work.error"));
       return true;

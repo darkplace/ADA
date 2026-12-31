@@ -370,6 +370,8 @@ impl AppData {
         self.read_manifest();
         self.providers.refresh_presence_for(&self.settings);
         self.model_catalog = crate::models::ModelCatalog::load(&self.data_dir);
+        self.providers.selected =
+            crate::pair::effective_selection_pair(&self.providers.selected, &self.model_catalog);
         self.update_keyring_notice();
     }
 
@@ -502,6 +504,10 @@ impl AppData {
     /// Applies the staged reload on the shell thread: only moves already-read values into place
     /// and refreshes the notices. All I/O happened in [`Self::stage_reload`].
     pub(crate) fn apply_reload(&mut self, staged: StagedReload) {
+        let previous_settings = self.settings.clone();
+        let previous_selected = self.providers.selected.clone();
+        let previous_pairs = pair_map(&self.projects, &self.tasks);
+        let settings_changed = staged.settings.is_some();
         self.notices.clear();
         if let ImportStatus::Failed(_) = &self.import {
             self.notices.push(self.import.to_string());
@@ -529,13 +535,36 @@ impl AppData {
             self.pipelines = pipelines;
         }
         self.model_catalog = staged.model_catalog;
-        self.providers.selected = staged.selection;
+        self.providers.selected =
+            crate::pair::effective_selection_pair(&staged.selection, &self.model_catalog);
         if let Some(presence) = staged.presence {
             self.providers.status = presence.status;
             self.providers.presence = presence.presence;
             self.providers.secrets = presence.secrets;
         }
         self.providers.apply_cli_sessions(staged.cli_sessions);
+        self.providers.retain_credential_facts_for_presence();
+        if settings_changed {
+            self.providers
+                .invalidate_for_settings(&previous_settings, &self.settings);
+        }
+        if previous_selected.provider != self.providers.selected.provider
+            || previous_selected.model != self.providers.selected.model
+        {
+            let next_provider = self.providers.selected.provider.clone();
+            self.providers
+                .invalidate_credential(&previous_selected.provider);
+            self.providers.invalidate_credential(&next_provider);
+        }
+        let next_pairs = pair_map(&self.projects, &self.tasks);
+        for (id, (previous_provider, previous_model)) in &previous_pairs {
+            if let Some((next_provider, next_model)) = next_pairs.get(id)
+                && (previous_provider != next_provider || previous_model != next_model)
+            {
+                self.providers.invalidate_credential(previous_provider);
+                self.providers.invalidate_credential(next_provider);
+            }
+        }
         self.update_keyring_notice();
     }
 
@@ -585,6 +614,7 @@ impl AppData {
         })?;
         if crate::settings::is_command(action) {
             let env = crate::commands::Env::live(&self.data_dir)?;
+            let previous_settings = self.settings.clone();
             let (outcome, doc) = crate::settings::run_with_catalog(
                 store,
                 &env,
@@ -593,12 +623,16 @@ impl AppData {
                 data,
                 Some(&self.model_catalog),
             )?;
-            self.providers.selected = crate::providers::ProviderSelection {
+            let selected = crate::providers::ProviderSelection {
                 provider: doc["provider"].as_str().unwrap_or("").into(),
                 model: doc["model"].as_str().unwrap_or("").into(),
             };
+            self.providers.selected =
+                crate::pair::effective_selection_pair(&selected, &self.model_catalog);
             self.settings = doc;
             self.settings_stored = true;
+            self.providers
+                .invalidate_for_settings(&previous_settings, &self.settings);
             self.providers.refresh_presence_for(&self.settings);
             self.update_keyring_notice();
             Ok(outcome)
@@ -616,6 +650,7 @@ impl AppData {
                     })
                 })
                 .collect();
+            let previous_settings = self.settings.clone();
             let (outcome, doc) = crate::setup::complete(
                 store,
                 &crate::commands::Env::live(&self.data_dir)?,
@@ -627,6 +662,10 @@ impl AppData {
             )?;
             self.settings = doc;
             self.settings_stored = true;
+            self.providers.selected =
+                crate::pair::effective_selection_pair(&self.providers.selected, &self.model_catalog);
+            self.providers
+                .invalidate_for_settings(&previous_settings, &self.settings);
             self.providers.refresh_presence_for(&self.settings);
             self.update_keyring_notice();
             Ok(outcome)
@@ -643,6 +682,40 @@ impl AppData {
             crate::commands::run(store, &self.data_dir, action, data)
         }
     }
+}
+
+/// Raw `(provider, model)` pair per project and task, used to invalidate credential state when a
+/// provider/model changes.
+fn pair_map(
+    projects: &[Project],
+    tasks: &[Task],
+) -> std::collections::BTreeMap<String, (String, String)> {
+    let mut map = std::collections::BTreeMap::new();
+    let project_provider: std::collections::BTreeMap<&str, &str> = projects
+        .iter()
+        .map(|project| (project.id.as_str(), project.provider.as_str()))
+        .collect();
+    for project in projects {
+        map.insert(
+            format!("p:{}", project.id.as_str()),
+            (project.provider.as_str().to_owned(), project.model.clone()),
+        );
+    }
+    for task in tasks {
+        let provider = task
+            .provider
+            .as_ref()
+            .map(|provider| provider.as_str())
+            .filter(|provider| !provider.trim().is_empty())
+            .or_else(|| project_provider.get(task.project_id.as_str()).copied())
+            .unwrap_or("")
+            .to_owned();
+        map.insert(
+            format!("t:{}", task.id.as_str()),
+            (provider, task.model.clone()),
+        );
+    }
+    map
 }
 
 /// Everything a background reload read; applied on the shell thread by [`AppData::apply_reload`].

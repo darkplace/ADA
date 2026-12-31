@@ -185,6 +185,8 @@ export interface Task {
   tokensOut: number;
   /** Orchestrator plus specialist USD, as the native table shows it. */
   costUsd: number;
+  /** False when a contributing call reported no price and the model is not declared free. */
+  costKnown?: boolean;
   updatedAt: number;
   createdAt: number;
   /** The task's own provider and model; empty means it inherits the project's. */
@@ -203,6 +205,14 @@ export interface Task {
   orchestratorEffort?: string | null;
   /** Questions this task is waiting on, oldest first (`pending_questions` in the shell's snapshot). */
   questions?: SnapshotQuestion[];
+  /** Questions already settled for this task, oldest first (`answered_questions` in the snapshot). */
+  answeredQuestions?: SnapshotAnsweredQuestion[];
+  /** Terminal outcome of the task's last turn, when the snapshot carries it. */
+  outcome?: string | null;
+  turnOutcome?: string | null;
+  turn_outcome?: string | null;
+  lastOutcome?: string | null;
+  lastTurnOutcome?: string | null;
 }
 
 /** The kinds of question an agent may ask (the legacy `QUESTION_KINDS`). */
@@ -240,6 +250,20 @@ export interface TaskQuestion {
  * plus `at`. It carries no task id, because it is shown inside its task; the views stamp it.
  */
 export type SnapshotQuestion = Omit<TaskQuestion, "taskId">;
+
+/**
+ * A settled question as the snapshot lists it (`tasks[].answeredQuestions`): the `question.asked`
+ * payload plus the answer and origin from its `question.answered` event. It carries no task id,
+ * because it is shown inside its task.
+ */
+export interface SnapshotAnsweredQuestion {
+  questionId: string;
+  question: ChatQuestion;
+  agent: string;
+  at?: number;
+  answer: Answer;
+  origin: string;
+}
 
 /** One specialist report, derived by the shell from a task's `specialist.*` event. */
 export interface Analysis {
@@ -334,6 +358,12 @@ export type ModelRouteMap = Record<string, Record<string, ModelRoute>>;
 /** Routes the shell reports for a provider. `access` may carry one or both (`both`/list). */
 export type ProviderAccess = ModelRoute | "both" | "none" | readonly ModelRoute[];
 
+/** Non-secret label of where a provider's credential was resolved from. */
+export type CredentialSource = "settings-env" | "keyring" | "env" | "cli-auth" | "none";
+
+/** Shared credential state reported by the shell: present alone is not a valid credential. */
+export type CredentialState = "missing" | "present" | "rejected";
+
 /** One catalog or custom provider as `ada-app` serializes it, plus the key presence. */
 export interface Provider {
   id: string;
@@ -348,6 +378,8 @@ export interface Provider {
   cliReady?: boolean;
   defaultModel: string;
   models: string[];
+  /** Whether the provider accepts a typed model id outside the detected list (`local`, custom, plugin adapters). */
+  openCatalog: boolean;
   keyPlaceholder: string;
   efforts: string[] | null;
   /** Whether the provider/model declares reasoning levels; absent or false means no invented levels. */
@@ -360,6 +392,10 @@ export interface Provider {
   custom?: boolean;
   /** Whether the keyring holds a key for it; `null` when the keyring could not be read. Never the key. */
   hasKey: boolean | null;
+  /** Non-secret source of the resolved credential (`settings-env`, `keyring`, `env`, `cli-auth`, `none`). */
+  credentialSource?: CredentialSource;
+  /** Shared credential state (`missing`, `present`, `rejected`); a rejected credential is never ready. */
+  credentialState?: CredentialState;
   /**
    * Whether the provider can be used right now: a saved credential, the installed OpenCode CLI
    * route, or a configured local endpoint with a real detection. `keyRequired:false`/`freeTier`
@@ -434,6 +470,8 @@ export interface ChatMessage {
   id: string;
   role: string;
   body: string;
+  /** Model reasoning of an assistant step, kept apart from the visible answer body. */
+  reasoning?: string | null;
   /** The state the message's own controls keep (`ada.chat.context.set`); `{}` when none. */
   context?: Record<string, unknown>;
   createdAt: number;
@@ -441,7 +479,12 @@ export interface ChatMessage {
   evidenceCount: number;
   /** Tool-result rows only: the call this row answers and the tool that ran (null if not stored). */
   callId?: string;
+  tool_call_id?: string | null;
   tool?: string | null;
+  /** Tool-result rows only: the stored terminal status (completed, failed or cancelled). */
+  status?: string | null;
+  toolStatus?: string | null;
+  tool_status?: string | null;
 }
 
 /** What one file of a patch does (legacy `PatchFile["status"]`). */
@@ -525,15 +568,27 @@ export interface OpenTask {
   hasOlder?: boolean;
   /** The id of the oldest event in `events`: the cursor for `ada.task.history`. */
   firstEventId?: number | null;
+  /** Terminal outcome of the task's last turn, when the snapshot carries it. */
+  outcome?: string | null;
+  turnOutcome?: string | null;
+  turn_outcome?: string | null;
+  lastOutcome?: string | null;
+  lastTurnOutcome?: string | null;
 }
 
-/** The context the last model call used. */
+/** The context the last model call used, plus the running turn's usage. */
 export interface TaskContext {
   tokensIn: number;
   cacheTokens: number;
+  /** Turn-cumulative output tokens of the live turn or the last recorded measurement. */
+  tokensOut?: number;
   contextTokens?: number;
   maxContextTokens?: number;
   compacting?: boolean;
+  /** Turn-cumulative USD cost; 0 when unknown, for compatibility. */
+  costUsd?: number;
+  /** True only when the displayed cost is fully known (reported or explicitly free). */
+  costKnown?: boolean;
 }
 
 /** The `ada.task.history` event: one older page of a task's events. */
@@ -810,6 +865,27 @@ export interface DetectionSnapshot {
   doctor: DetectionDoctorCheck[];
 }
 
+/** Sculta's real status as carried by the host's local game-asset detection. */
+export interface GameAssetScultaDetection {
+  available: boolean;
+  binaryPath?: string;
+  version?: string | null;
+}
+
+/** Blender resolved from `BLENDER_BIN` or PATH by the host's local game-asset detection. */
+export interface GameAssetBlenderDetection {
+  available: boolean;
+  path?: string;
+  version?: string | null;
+}
+
+/** Local 3D game-asset tooling detected by the host; `localReady` is true only when both are available. */
+export interface GameAssetsDetection {
+  sculta: GameAssetScultaDetection;
+  blender: GameAssetBlenderDetection;
+  localReady: boolean;
+}
+
 /** What produced a quality metric (`ada-app/src/quality.rs`). */
 export type QualitySource = "pipeline" | "builder" | "specialist";
 
@@ -923,6 +999,8 @@ export interface ProviderModelRefresh {
   models?: string[];
   efforts?: unknown;
   contexts?: unknown;
+  maxOutputs?: unknown;
+  modelMaxOutputs?: unknown;
   free?: unknown;
   caps?: unknown;
   error?: string | null;
@@ -939,6 +1017,8 @@ export interface Snapshot {
   engineLifecycle?: Record<EngineId, EngineLifecycle>;
   /** Platform detection; `null` while the shell has not answered yet, absent in a shell without it. */
   detection?: DetectionSnapshot | null;
+  /** Real host detection of Sculta and Blender for local 3D game assets; absent in old shells. */
+  gameAssets?: GameAssetsDetection | null;
   /** The own Builder: detected coding agents, finished runs and the live run per project. */
   builder?: { status?: { state?: string; backend?: string; detail?: string } | null; backend?: BuilderBackend | null; runs?: BuilderRun[]; run?: Record<string, BuilderRunState> };
   /** Last check per integration id (`searxng`, `context7`, `ida-pro`, `rea`). Absent until one ran or the shell has none. */
@@ -948,6 +1028,8 @@ export interface Snapshot {
   modelEfforts?: ModelEffortsMap;
   /** Current context window per provider and model (`providerId -> modelId -> tokens`). */
   modelContexts?: Record<string, Record<string, number | { contextTokens?: number | null; tokens?: number | null } | null>>;
+  /** Declared max output tokens per provider and model (`providerId -> modelId -> tokens`). */
+  modelMaxOutputs?: Record<string, Record<string, number | { maxOutputTokens?: number | null; tokens?: number | null } | null>>;
   /** Free models per provider and model (`providerId -> modelId -> free`). */
   modelFree?: ModelFreeMap;
   /** Effective route per provider and model (`providerId -> modelId -> "key" | "cli"`). */

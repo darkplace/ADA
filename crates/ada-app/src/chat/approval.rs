@@ -218,6 +218,8 @@ pub struct ResolvePost {
     pub args: Option<Value>,
     #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

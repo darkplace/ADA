@@ -3,7 +3,9 @@
 //! ADA must never assume the host: every field is detected at runtime from the OS and injected
 //! environment source, unknown values stay honest (`None`/empty) and only presence/paths are
 //! resolved (no tool is executed to probe it). Detection goes through [`EnvHost`] so tests use a
-//! pure fake host without touching the machine or spawning processes.
+//! pure fake host without touching the machine or spawning processes. The local game-asset
+//! detection adds Sculta (native status source) and Blender (`BLENDER_BIN`/PATH with a bounded
+//! `--version` probe run only on a worker thread, never on the render/snapshot path).
 //!
 //! The detected snapshot is cached per process (`current()`, `invalidate()`, `refresh()`), and
 //! prompts receive the stable [`RuntimeEnv::prompt_block`] once per task/run.
@@ -443,6 +445,60 @@ pub const TOOL_CANDIDATES: &[&str] = &[
     "zword", "zword-mcp", "bwrap", "sandbox-exec",
 ];
 
+/// Per-field Sculta availability from the native `sculta.status` source. A missing path or
+/// version stays `None`; nothing is invented.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScultaGameAsset {
+    pub available: bool,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Per-field Blender availability resolved from `BLENDER_BIN` or the PATH lookup. A version is
+/// present only when the bounded `--version` probe succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlenderGameAsset {
+    pub available: bool,
+    pub path: Option<String>,
+    pub version: Option<String>,
+}
+
+/// Local game-asset tooling detection: one honest field per tool plus the derived `localReady`
+/// flag (true only when both are available).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GameAssetsDetection {
+    pub sculta: ScultaGameAsset,
+    pub blender: BlenderGameAsset,
+}
+
+impl GameAssetsDetection {
+    /// Both Sculta and Blender were detected as available.
+    pub fn local_ready(&self) -> bool {
+        self.sculta.available && self.blender.available
+    }
+
+    /// Exact contract shape exposed to views and prompts:
+    /// `{"sculta":{"available","binaryPath","version"},"blender":{"available","path","version"},"localReady"}`.
+    pub fn json(&self) -> Value {
+        json!({
+            "sculta": {
+                "available": self.sculta.available,
+                "binaryPath": self.sculta.binary_path,
+                "version": self.sculta.version,
+            },
+            "blender": {
+                "available": self.blender.available,
+                "path": self.blender.path,
+                "version": self.blender.version,
+            },
+            "localReady": self.local_ready(),
+        })
+    }
+}
+
+/// Upper bound for the bounded local Blender `--version` probe.
+pub const BLENDER_VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Complete runtime snapshot handed to prompts and consumers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeEnv {
@@ -456,6 +512,9 @@ pub struct RuntimeEnv {
     pub shell: Option<DetectedShell>,
     pub sandbox: SandboxInfo,
     pub tools: ToolCatalog,
+    /// Detected local game-asset tools (Sculta from the native status source, Blender from
+    /// `BLENDER_BIN`/PATH). Defaults to absent until the host refreshes the detection.
+    pub game_assets: GameAssetsDetection,
 }
 
 /// Neutral OS label: detected name/version when present, family label otherwise, `unknown` if
@@ -519,6 +578,7 @@ impl RuntimeEnv {
             shell,
             sandbox,
             tools,
+            game_assets: GameAssetsDetection::default(),
         }
     }
 
@@ -629,6 +689,10 @@ impl RuntimeEnv {
 
     pub fn has_any_tool(&self, names: &[&str]) -> bool {
         names.iter().any(|name| self.has_tool(name))
+    }
+
+    pub fn game_assets(&self) -> &GameAssetsDetection {
+        &self.game_assets
     }
 
     pub fn default_shell(&self) -> Option<&ShellEntry> {
@@ -1100,6 +1164,124 @@ fn detect_windows_os_info() -> OsInfo {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Local game-asset tool detection (Sculta + Blender) and its cache
+// ---------------------------------------------------------------------------------------------
+
+fn blender_binary_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "blender.exe"
+    } else {
+        "blender"
+    }
+}
+
+/// Bounded local `--version` probe of the resolved Blender executable. Timeout, spawn error,
+/// non-zero exit or unparseable output is an honest `None`.
+fn probe_blender_version(path: &Path) -> Option<String> {
+    if !crate::platform::fs::is_executable(path) {
+        return None;
+    }
+    let program = path.to_string_lossy();
+    match crate::wave4::run_capture(&program, &["--version"], BLENDER_VERSION_TIMEOUT) {
+        Ok((true, output)) => crate::detection::engines::parse_version_output(&output),
+        _ => None,
+    }
+}
+
+/// Real Blender detection: `BLENDER_BIN` only when it names an existing executable file,
+/// otherwise `blender` (`blender.exe` on Windows) through the existing PATH lookup. No install
+/// path, vendor or hardware assumption.
+pub fn detect_blender_on_host() -> BlenderGameAsset {
+    let configured = std::env::var("BLENDER_BIN").ok();
+    detect_blender_with(
+        configured.as_deref(),
+        |name| crate::platform::which::which(name),
+        |path| crate::platform::fs::is_executable(path),
+        probe_blender_version,
+    )
+}
+
+/// Testable core of [`detect_blender_on_host`] with injected environment, PATH lookup,
+/// executability check and bounded version probe.
+pub fn detect_blender_with(
+    blender_bin: Option<&str>,
+    which: impl Fn(&str) -> Option<PathBuf>,
+    is_executable: impl Fn(&Path) -> bool,
+    probe_version: impl Fn(&Path) -> Option<String>,
+) -> BlenderGameAsset {
+    let explicit = blender_bin
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| is_executable(path));
+    let resolved = explicit.or_else(|| which(blender_binary_name()));
+    match resolved {
+        Some(path) => BlenderGameAsset {
+            available: true,
+            path: Some(path.display().to_string()),
+            version: probe_version(&path),
+        },
+        None => BlenderGameAsset::default(),
+    }
+}
+
+fn game_assets_cache() -> &'static RwLock<GameAssetsDetection> {
+    static CACHE: OnceLock<RwLock<GameAssetsDetection>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(GameAssetsDetection::default()))
+}
+
+/// Last published game-asset detection (never spawns a process).
+pub fn current_game_assets() -> GameAssetsDetection {
+    game_assets_cache()
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn publish_game_assets(update: impl FnOnce(&mut GameAssetsDetection)) -> GameAssetsDetection {
+    let detection = {
+        let mut guard = game_assets_cache()
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        update(&mut guard);
+        guard.clone()
+    };
+    apply_game_assets_to_runtime(&detection);
+    detection
+}
+
+/// Publishes the Sculta field from the native `sculta.status` payload, keeping the last Blender
+/// field and refreshing the cached runtime snapshot for later prompts/turns.
+pub fn set_game_assets_sculta(sculta: ScultaGameAsset) -> GameAssetsDetection {
+    publish_game_assets(|detection| detection.sculta = sculta)
+}
+
+/// Publishes the Blender field from a worker probe, keeping the last Sculta field.
+pub fn set_game_assets_blender(blender: BlenderGameAsset) -> GameAssetsDetection {
+    publish_game_assets(|detection| detection.blender = blender)
+}
+
+fn apply_game_assets_to_runtime(detection: &GameAssetsDetection) {
+    let cache = global_cache();
+    let mut guard = cache
+        .slot
+        .write()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(env) = guard.as_ref()
+        && env.game_assets != *detection
+    {
+        let mut next = (**env).clone();
+        next.game_assets = detection.clone();
+        *guard = Some(Arc::new(next));
+    }
+}
+
+fn with_detected_game_assets(mut env: RuntimeEnv) -> RuntimeEnv {
+    env.game_assets = current_game_assets();
+    env
+}
+
+// ---------------------------------------------------------------------------------------------
 // Process/session cache and manual refresh
 // ---------------------------------------------------------------------------------------------
 
@@ -1142,7 +1324,7 @@ fn global_cache() -> &'static EnvCache {
 /// The cached snapshot of this process; repeated calls do not probe again until `refresh` or
 /// `invalidate`.
 pub fn current() -> Arc<RuntimeEnv> {
-    global_cache().get(|| RuntimeEnv::detect(&SystemEnvHost))
+    global_cache().get(|| with_detected_game_assets(RuntimeEnv::detect(&SystemEnvHost)))
 }
 
 /// Drops the cached snapshot; the next `current()` detects again.
@@ -1152,7 +1334,7 @@ pub fn invalidate() {
 
 /// Re-detects and replaces the cached snapshot (`invalidate()` plus immediate `current()`).
 pub fn refresh() -> Arc<RuntimeEnv> {
-    global_cache().refresh(|| RuntimeEnv::detect(&SystemEnvHost))
+    global_cache().refresh(|| with_detected_game_assets(RuntimeEnv::detect(&SystemEnvHost)))
 }
 
 // ---------------------------------------------------------------------------------------------

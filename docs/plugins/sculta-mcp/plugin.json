@@ -14,6 +14,15 @@
   "surfaces": ["orchestrator"],
   "capabilities": {},
   "defaultEnabled": true,
+  "prompts": [
+    {
+      "file": "prompts/game-assets.md",
+      "kind": "goal",
+      "name": "Local game assets with Sculta and Blender",
+      "goal": "create",
+      "targetKind": "any"
+    }
+  ],
   "tools": [
     {
       "name": "eval",

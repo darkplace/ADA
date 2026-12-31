@@ -280,20 +280,28 @@ pub fn selection_for(
     if let Some(project) = project
         && let Some(provider) = provider_for_runtime(runtime)
     {
-        if project.provider.as_str() == provider
-            && let Some(model) = nonempty(&project.model)
-        {
-            return (Some(model), None);
+        let empty = crate::models::ModelCatalog::default();
+        let pair = crate::pair::effective_project_pair(
+            project.provider.as_str(),
+            &project.model,
+            &empty,
+        );
+        if pair.provider.as_str() == provider && !pair.model.is_empty() {
+            return (Some(pair.model), None);
         }
-        if let Some(primary) = project.orchestrator_chain.first()
-            && primary.provider.as_str() == provider
-            && let Some(model) = nonempty(&primary.model)
-        {
-            let effort = primary
-                .effort
-                .map(|effort| effort.as_str())
-                .and_then(effort_text);
-            return (Some(model), effort);
+        if let Some(primary) = project.orchestrator_chain.first() {
+            let pair = crate::pair::effective_project_pair(
+                primary.provider.as_str(),
+                &primary.model,
+                &empty,
+            );
+            if pair.provider.as_str() == provider && !pair.model.is_empty() {
+                let effort = primary
+                    .effort
+                    .map(|effort| effort.as_str())
+                    .and_then(effort_text);
+                return (Some(pair.model), effort);
+            }
         }
     }
     if settings["specialistRuntime"].as_str().map(str::trim) == Some(runtime)

@@ -1,40 +1,11 @@
 import { host, signal } from "nsh";
 import { BUILTIN_TEMPLATES, IDEA_COUNTS } from "./i18n-templates";
-import { addMutationHandler, notice, saveSettings, selectedProjectId, selectedTaskId, settings, snapshot, t } from "./store";
+import { addMutationHandler, lang, notice, saveSettings, selectedProjectId, selectedTaskId, settings, snapshot, t } from "./store";
 import type { Mutation, Project, ProjectSpecEvent } from "./types";
 
-// What the project page adds to the legacy composer: the goal mode, the prompt library (starters, the
-// templates saved in settings and the favorites) and the deletion of the project. The views only
-// collect values and post: the shell validates, writes and answers with a snapshot and a mutation.
-
-// ---- Run as goal ------------------------------------------------------------------------------
-
-/** What was chosen per project, so switching projects keeps each switch and budget. */
-export const goalModes = signal<Record<string, boolean>>({});
-export const goalBudgets = signal<Record<string, string>>({});
-
-/** The legacy caps the budget at a billion tokens; 0 is no budget. */
-export const GOAL_BUDGET_MAX = 1_000_000_000;
-
-export const goalModeOf = (id: string): boolean => goalModes()[id] === true;
-/** What the box holds: digits only, empty while there is no budget (the box shows 0 as its placeholder). */
-export const goalBudgetOf = (id: string): string => goalBudgets()[id] ?? "";
-
-export function setGoalMode(id: string, on: boolean): void {
-  goalModes.set({ ...goalModes(), [id]: on });
-}
-
-/** Keeps the digits only, without leading zeros and under the cap: the box never holds a bad number. */
-export function setGoalBudget(id: string, text: string): void {
-  const digits = text.replace(/[^0-9]/g, "").replace(/^0+/, "").slice(0, 10);
-  const value = digits === "" ? "" : String(Math.min(GOAL_BUDGET_MAX, Number(digits)));
-  goalBudgets.set({ ...goalBudgets(), [id]: value });
-}
-
-/** The goal the create posts when the switch is on: the request is the objective, 0 is no budget. */
-export function goalFor(id: string, request: string): { objective: string; tokenBudget: number } | null {
-  return goalModeOf(id) ? { objective: request, tokenBudget: Number(goalBudgetOf(id) || "0") } : null;
-}
+// What the project page adds to the legacy composer: the prompt library (starters, the templates
+// saved in settings and the favorites) and the deletion of the project. The views only collect
+// values and post: the shell validates, writes and answers with a snapshot and a mutation.
 
 // ---- The prompt library -----------------------------------------------------------------------
 
@@ -92,9 +63,19 @@ export function favoriteIds(): string[] {
   return Array.isArray(raw) ? raw.filter((id): id is string => typeof id === "string") : [];
 }
 
-/** The starters in the page's language; the legacy falls back to nothing, the dictionary has all three. */
+/** The built-in entries that depend on the host detecting both Sculta and Blender. */
+const GAME_ASSET_STARTER_ID = "create:game-3d-assets";
+const GAME_ASSET_IDEA_KEY = "idea.create.8";
+
+/** True only when the host snapshot reports both local 3D asset tools available. */
+export function gameAssetsLocalReady(): boolean {
+  return snapshot().gameAssets?.localReady === true;
+}
+
+/** The starters in the page's language; entries that need local 3D tooling are hidden until detected. */
 export function starterTemplates(): TaskTemplate[] {
-  return BUILTIN_TEMPLATES.map((starter) => {
+  const ready = gameAssetsLocalReady();
+  return BUILTIN_TEMPLATES.filter((starter) => ready || starter.id !== GAME_ASSET_STARTER_ID).map((starter) => {
     const key = `template.${starter.id.replace(/:/g, ".")}`;
     return {
       id: `builtin:${starter.id}`,
@@ -138,7 +119,12 @@ export function shownTemplates(p: Project): TaskTemplate[] {
 /** The requests the legacy suggests under the box for a goal; a goal it never named has none. */
 export function ideasOf(goal: string): string[] {
   const out: string[] = [];
-  for (let i = 0; i < (IDEA_COUNTS[goal] ?? 0); i += 1) out.push(t(`idea.${goal}.${i}`));
+  const ready = gameAssetsLocalReady();
+  for (let i = 0; i < (IDEA_COUNTS[goal] ?? 0); i += 1) {
+    const key = `idea.${goal}.${i}`;
+    if (!ready && key === GAME_ASSET_IDEA_KEY) continue;
+    out.push(t(key));
+  }
   return out;
 }
 
@@ -342,23 +328,63 @@ export const projectSpecEvents = signal<Record<string, ProjectSpecEvent>>({});
 
 const specText = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
 
+/** Request id of a Retry post still waiting for its `ada.project.spec` notice, per project. */
+export const specRetryPending = signal<Record<string, string>>({});
+
+/** The prefix the host uses when the model answered with no usable content. */
+const EMPTY_SPEC_PREFIX = "the model returned an empty spec";
+
+/** Whether the host error is the empty-model failure, so Details shows the friendly copy. */
+export function isEmptyModelSpecError(error: string): boolean {
+  return error.trim().toLowerCase().startsWith(EMPTY_SPEC_PREFIX);
+}
+
 /** Combines the snapshot's `project.spec` with the latest completion notice for Details. */
 export function projectSpecView(project: Project): ProjectSpecView {
   const spec = project.spec;
   const event = projectSpecEvents()[project.id];
   const terminal = event !== undefined && typeof event.ok === "boolean";
-  const generating = !terminal && spec?.generating === true;
+  const pending = specRetryPending()[project.id] !== undefined;
+  const generating = (!terminal && spec?.generating === true) || pending;
   const eventOk = terminal && event.ok === true;
   const eventFailed = terminal && event.ok === false;
   const present = spec?.present === true || eventOk;
   const specPath = specText(spec?.specPath) || (eventOk ? specText(event.specPath) : "");
   const adrPath = specText(spec?.adrPath) || (eventOk ? specText(event.adrPath) : "");
   let error: string | null = null;
-  if (!present && !generating) {
-    if (typeof spec?.error === "string") error = spec.error;
-    else if (eventFailed) error = specText(event.error);
+  if (!present) {
+    if (eventFailed) error = specText(event.error);
+    else if (typeof spec?.error === "string") error = spec.error;
   }
   return { present, specPath, adrPath, generating, error };
+}
+
+let specRetrySeq = 0;
+
+function clearSpecRetry(id: string): void {
+  const current = specRetryPending();
+  if (current[id] === undefined) return;
+  const next = { ...current };
+  delete next[id];
+  specRetryPending.set(next);
+}
+
+/** Posts a Retry for the failed automatic Spec without `overwrite`: the host reuses its brief. */
+export function retryProjectSpec(id: string): void {
+  const project = snapshot().projects.find((p) => p.id === id);
+  if (project === undefined) return;
+  if (specRetryPending()[id] !== undefined) return;
+  const view = projectSpecView(project);
+  if (view.present || view.generating) return;
+  specRetrySeq += 1;
+  const requestId = `spec-retry-${Date.now().toString(36)}-${specRetrySeq}`;
+  specRetryPending.set({ ...specRetryPending(), [id]: requestId });
+  try {
+    host.post("ada.project.spec", { requestId, projectId: id, language: lang() });
+  } catch {
+    clearSpecRetry(id);
+    projectSpecEvents.set({ ...projectSpecEvents(), [id]: { projectId: id, ok: false, error: t("work.error") } });
+  }
 }
 
 let specConnected = false;
@@ -367,10 +393,30 @@ let specConnected = false;
 export function connectProjectSpec(): void {
   if (specConnected) return;
   specConnected = true;
-  host.on<ProjectSpecEvent>("ada.project.spec", (event) => {
-    const projectId = specText(event?.projectId);
+  host.on<ProjectSpecEvent & { requestId?: unknown }>("ada.project.spec", (event) => {
+    let projectId = specText(event?.projectId);
+    const requestId = specText(event?.requestId);
+    if (requestId !== "") {
+      const matched = Object.entries(specRetryPending()).find(([, pending]) => pending === requestId)?.[0];
+      if (matched !== undefined) {
+        if (projectId === "") projectId = matched;
+        clearSpecRetry(matched);
+      }
+    }
     if (projectId === "") return;
-    projectSpecEvents.set({ ...projectSpecEvents(), [projectId]: event });
+    let normalized: ProjectSpecEvent = event;
+    if (typeof event.ok !== "boolean") {
+      if (event.code === "exists") {
+        normalized = { ...event, projectId, ok: true, specPath: specText(event.specPath) || "docs/spec.md" };
+      } else if (typeof event.error === "string") {
+        normalized = { ...event, projectId, ok: false };
+      } else {
+        return;
+      }
+    } else {
+      normalized = { ...event, projectId };
+    }
+    projectSpecEvents.set({ ...projectSpecEvents(), [projectId]: normalized });
   });
   host.on("ada.snapshot", () => {
     if (Object.keys(projectSpecEvents()).length > 0) projectSpecEvents.set({});

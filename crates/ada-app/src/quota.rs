@@ -112,13 +112,21 @@ pub struct Io<'a> {
     pub post: Box<dyn Fn(&str, &[(&str, String)], &str) -> Result<(u16, String), String> + Sync + 'a>,
     /// Waits between two attempts, as the legacy waits before re-reading a rotated token.
     pub sleep: Box<dyn Fn(u64) + Sync + 'a>,
-    /// The key the app keeps for a provider, as the keyring has it.
-    pub key: Box<dyn Fn(&str) -> Option<String> + Sync + 'a>,
+    /// The shared credential resolver for one provider (value + non-secret source).
+    pub key: Box<dyn Fn(&str) -> Option<crate::providers::ResolvedCredential> + Sync + 'a>,
+    /// Shared credential facts, when the probe runs inside the shell's host.
+    pub credential_store: Option<crate::providers::CredentialStore>,
 }
 
 impl<'a> Io<'a> {
     /// The real environment: the clock, `HOME`, the variables, the commands and the network.
-    pub fn real(now: i64, key: Box<dyn Fn(&str) -> Option<String> + Sync + 'a>) -> Io<'a> {
+    pub fn real(
+        now: i64,
+        credential_store: Option<crate::providers::CredentialStore>,
+        key: Box<
+            dyn Fn(&str) -> Option<crate::providers::ResolvedCredential> + Sync + 'a,
+        >,
+    ) -> Io<'a> {
         Io {
             now,
             home: std::env::var_os("HOME")
@@ -131,6 +139,7 @@ impl<'a> Io<'a> {
             post: Box::new(http_post),
             sleep: Box::new(|millis| std::thread::sleep(Duration::from_millis(millis))),
             key,
+            credential_store,
         }
     }
 }
@@ -870,11 +879,30 @@ fn commandcode_get(io: &Io<'_>, path: &str, key: &str) -> Api {
     }
 }
 
-/// The key the CLI keeps in `~/.commandcode/auth.json`, as its `readKey` reads it.
+/// The key the CLI keeps in `~/.commandcode/auth.json`, using the shared `apiKey`/`token` reader.
 fn commandcode_file_key(home: Option<&Path>) -> Option<String> {
-    let raw = std::fs::read_to_string(home?.join(".commandcode/auth.json")).ok()?;
-    let document: Value = serde_json::from_str(&raw).ok()?;
-    text(document.get("apiKey"))
+    crate::providers::cli_auth_key_in("commandcode", home?)
+}
+
+fn mark_probe(
+    io: &Io<'_>,
+    provider: &str,
+    credential: Option<&crate::providers::ResolvedCredential>,
+    accepted: bool,
+) {
+    let (Some(store), Some(credential)) = (&io.credential_store, credential) else {
+        return;
+    };
+    let fingerprint = crate::providers::credential_fingerprint(
+        provider,
+        credential.source,
+        &credential.value,
+    );
+    if accepted {
+        store.mark_accepted(provider, credential.source, fingerprint);
+    } else {
+        store.mark_rejected(provider, credential.source, fingerprint);
+    }
 }
 
 /// `commandCodePlan`: the plans it publishes, by the prefix of their id.
@@ -964,14 +992,31 @@ pub fn parse_command_code_usage(
 }
 
 fn commandcode(io: &Io<'_>) -> Result<(Vec<QuotaGroup>, Option<String>), String> {
-    let expired = || "Command Code rejects the saved key (401); run cmd logout and cmd login".to_owned();
-    let key = (io.key)("commandcode")
-        .filter(|key| !key.trim().is_empty())
-        .or_else(|| commandcode_file_key(io.home.as_deref()))
-        .ok_or_else(|| "Command Code has no saved key; run cmd login".to_owned())?;
-    let who = commandcode_get(io, COMMANDCODE_WHOAMI, &key);
+    let credential = (io.key)("commandcode")
+        .filter(|credential| !credential.value.trim().is_empty())
+        .or_else(|| {
+            commandcode_file_key(io.home.as_deref()).map(|value| {
+                crate::providers::ResolvedCredential {
+                    value,
+                    source: crate::providers::CredentialSource::CliAuth,
+                }
+            })
+        });
+    let Some(credential) = credential else {
+        return Err("Command Code has no saved key; run cmd login".to_owned());
+    };
+    let key = credential.value.as_str();
+    let rejected = |status: u16| {
+        mark_probe(io, "commandcode", Some(&credential), false);
+        crate::providers::auth_rejection_message(
+            "commandcode",
+            credential.source,
+            Some(status),
+        )
+    };
+    let who = commandcode_get(io, COMMANDCODE_WHOAMI, key);
     if who.status == 401 || who.status == 403 {
-        return Err(expired());
+        return Err(rejected(who.status));
     }
     let who_body = who
         .body
@@ -984,20 +1029,20 @@ fn commandcode(io: &Io<'_>) -> Result<(Vec<QuotaGroup>, Option<String>), String>
         let encoded: String = url::form_urlencoded::byte_serialize(org_id.as_bytes()).collect();
         format!("?orgId={encoded}")
     };
-    let credits = commandcode_get(io, &format!("/alpha/billing/credits{query}"), &key);
-    let subscription = commandcode_get(io, &format!("/alpha/billing/subscriptions{query}"), &key);
-    let summary = commandcode_get(io, &format!("/alpha/usage/summary{query}"), &key);
+    let credits = commandcode_get(io, &format!("/alpha/billing/credits{query}"), key);
+    let subscription = commandcode_get(io, &format!("/alpha/billing/subscriptions{query}"), key);
+    let summary = commandcode_get(io, &format!("/alpha/usage/summary{query}"), key);
     let (groups, plan) = parse_command_code_usage(
         credits.body.as_ref(),
         subscription.body.as_ref(),
         summary.body.as_ref(),
     );
     if groups.is_empty() {
-        let rejected = [credits.status, subscription.status, summary.status]
-            .iter()
-            .any(|status| *status == 401 || *status == 403);
-        return Err(if rejected {
-            expired()
+        let rejected_status = [credits.status, subscription.status, summary.status]
+            .into_iter()
+            .find(|status| *status == 401 || *status == 403);
+        return Err(if let Some(status) = rejected_status {
+            rejected(status)
         } else {
             credits
                 .error
@@ -1006,6 +1051,7 @@ fn commandcode(io: &Io<'_>) -> Result<(Vec<QuotaGroup>, Option<String>), String>
                 .unwrap_or_else(|| "Command Code usage is unavailable".to_owned())
         });
     }
+    mark_probe(io, "commandcode", Some(&credential), true);
     Ok((groups, plan))
 }
 
@@ -1125,27 +1171,61 @@ pub fn parse_opencode_go_usage(payload: &Value) -> Vec<QuotaGroup> {
 }
 
 fn opencode_go(io: &Io<'_>) -> Result<(Vec<QuotaGroup>, Option<String>), String> {
-    let keys = opencode_go_keys(io.home.as_deref());
+    let mut keys: Vec<(String, Option<crate::providers::CredentialSource>)> = Vec::new();
+    if let Some(credential) = (io.key)("opencode-go")
+        .filter(|credential| !credential.value.trim().is_empty())
+    {
+        keys.push((credential.value, Some(credential.source)));
+    }
+    for (_, key) in opencode_go_keys(io.home.as_deref()) {
+        if !keys.iter().any(|(existing, _)| existing == &key) {
+            keys.push((key, None));
+        }
+    }
     if keys.is_empty() {
         return Err("No OpenCode Go key was found".to_owned());
     }
     // A machine can hold several Go accounts: the first one with a live subscription answers.
     let mut error = "OpenCode Go usage is unavailable".to_owned();
-    for (_, key) in keys {
+    for (key, source) in keys {
         let headers = [
             ("accept", "application/json".to_owned()),
             ("authorization", format!("Bearer {key}")),
             ("x-opencode-session", "ada-quota".to_owned()),
             ("user-agent", "ADA quota provider".to_owned()),
         ];
+        let credential = source.map(|source| crate::providers::ResolvedCredential {
+            value: key.clone(),
+            source,
+        });
         let body = match (io.get)(OPENCODE_GO_USAGE_URL, &headers) {
             Ok((200, body)) => body,
             Ok((401, _)) => {
-                error = "The OpenCode Go key has expired; create a new one in the Console".to_owned();
+                if let Some(credential) = &credential {
+                    mark_probe(io, "opencode-go", Some(credential), false);
+                }
+                error = match &credential {
+                    Some(credential) => crate::providers::auth_rejection_message(
+                        "opencode-go",
+                        credential.source,
+                        Some(401),
+                    ),
+                    None => "The OpenCode Go key has expired; create a new one in the Console".to_owned(),
+                };
                 continue;
             }
             Ok((403, _)) => {
-                error = "This OpenCode workspace has no Go subscription".to_owned();
+                if let Some(credential) = &credential {
+                    mark_probe(io, "opencode-go", Some(credential), false);
+                }
+                error = match &credential {
+                    Some(credential) => crate::providers::auth_rejection_message(
+                        "opencode-go",
+                        credential.source,
+                        Some(403),
+                    ),
+                    None => "This OpenCode workspace has no Go subscription".to_owned(),
+                };
                 continue;
             }
             Ok((status, _)) => {
@@ -1164,6 +1244,9 @@ fn opencode_go(io: &Io<'_>) -> Result<(Vec<QuotaGroup>, Option<String>), String>
         let groups = parse_opencode_go_usage(&payload);
         if groups.is_empty() {
             continue;
+        }
+        if let Some(credential) = &credential {
+            mark_probe(io, "opencode-go", Some(credential), true);
         }
         return Ok((groups, None));
     }

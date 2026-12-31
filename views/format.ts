@@ -13,9 +13,27 @@ export function fmtInt(n: number): string {
   return String(Math.trunc(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-/** The legacy `compactTokens`: `950`, `12k`, `1.5M`. */
+/**
+ * Compact token units: `950`, `12k`, `1.5M`, `1.2B`, `2T`; M/B/T keep one decimal and drop `.0`.
+ * A rounded value that reaches 1000 of its unit promotes to the next unit (`999,500` -> `1M`),
+ * while values rounding below it stay in the smaller unit (`999,499` -> `999k`).
+ */
 export function fmtTokens(n: number): string {
-  return n >= 1_000_000 ? `${Number((n / 1_000_000).toFixed(1))}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n);
+  if (!Number.isFinite(n) || n <= 0) return "0";
+  if (n >= 1_000_000_000_000) return `${Number((n / 1_000_000_000_000).toFixed(1))}T`;
+  if (n >= 1_000_000_000) {
+    const billions = Number((n / 1_000_000_000).toFixed(1));
+    return billions >= 1000 ? `${Number((n / 1_000_000_000_000).toFixed(1))}T` : `${billions}B`;
+  }
+  if (n >= 1_000_000) {
+    const millions = Number((n / 1_000_000).toFixed(1));
+    return millions >= 1000 ? `${Number((n / 1_000_000_000).toFixed(1))}B` : `${millions}M`;
+  }
+  if (n >= 1000) {
+    const thousands = Math.round(n / 1000);
+    return thousands >= 1000 ? `${Number((n / 1_000_000).toFixed(1))}M` : `${thousands}k`;
+  }
+  return String(n);
 }
 
 /** Compact context-window size for the model picker: `200K`, `1M`, `1.5M`. */
@@ -42,6 +60,15 @@ export function fmtElapsed(ms: number): string {
 export function fmtUsd(usd: number): string {
   if (!usd) return "$0.00";
   return usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`;
+}
+
+/**
+ * A price that is never invented: `costKnown === false` renders the localized unknown-price state
+ * instead of `$0.00`, while a known (or legacy unmarked) amount keeps `fmtUsd`.
+ */
+export function fmtCost(usd: number | undefined, costKnown: boolean | undefined, unknown: string): string {
+  if (costKnown === false) return unknown;
+  return fmtUsd(usd ?? 0);
 }
 
 /**

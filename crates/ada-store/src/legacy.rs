@@ -436,6 +436,7 @@ impl LegacyDatabase {
                             role,
                             body,
                             model_text: None,
+                            reasoning: None,
                             // The legacy renderer kept the form state in `localStorage`, not in
                             // this database: an imported turn carries no state.
                             context: serde_json::json!({}),

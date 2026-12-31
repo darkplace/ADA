@@ -434,6 +434,11 @@ pub enum Event {
         action: &'static str,
         data: Value,
     },
+    /// The host should refresh the local game-asset tool detection (native Sculta status + a
+    /// coalesced bounded Blender probe) for prompts and the snapshot.
+    GameAssetsRefresh,
+    /// A Blender presence probe ended; sent by its worker thread.
+    GameAssetsBlender(crate::runtime_env::BlenderGameAsset),
 }
 
 /// Development override: `ADA_NSH_BUNDLE` points at a bundle on disk. It exists only in debug
@@ -1226,8 +1231,9 @@ impl NshHost {
         self.terminal.stop_all();
     }
 
-    /// Sends `data` to the app as host event `name` (`host.on(name, …)` in TSX).
-    pub fn send(&self, name: &str, data: Value) {
+    /// Sends `data` to the app as host event `name` (`host.on(name, …)` in TSX). Returns whether
+    /// the event was delivered (a snapshot identical to the last visible one is not sent).
+    pub fn send(&self, name: &str, data: Value) -> bool {
         let mut snapshot_digest_to_send = None;
         let layout_text = if name == LAYOUT {
             Some(data.to_string())
@@ -1239,29 +1245,35 @@ impl NshHost {
             // data). Hashing the fields in place avoids cloning or retaining the whole JSON value.
             let digest = snapshot_digest(&data);
             if *self.last_snapshot.borrow() == digest {
-                return;
+                return false;
             }
             snapshot_digest_to_send = Some(digest);
         } else if name == LAYOUT
             && self.last_layout.borrow().as_ref() == layout_text.as_ref()
         {
-            return;
+            return false;
         }
         if name.starts_with("ada.terminal.") { crate::terminal::trace(&format!("host->views begin {name}")); }
         crate::debug::outgoing(name, &data);
-        if let Err(error) = self.channel.send(name, data) {
+        let delivered = if let Err(error) = self.channel.send(name, data) {
             crate::debug::event(
                 crate::debug::Subsystem::Views,
                 crate::debug::Level::Error,
                 crate::debug::Event::DeliveryFailed,
             );
             eprintln!("nsh-error: cannot send {name}: {error}");
+            false
         } else if let Some(digest) = snapshot_digest_to_send {
             *self.last_snapshot.borrow_mut() = digest;
+            true
         } else if let Some(text) = layout_text {
             *self.last_layout.borrow_mut() = Some(text);
-        }
+            true
+        } else {
+            true
+        };
         if name.starts_with("ada.terminal.") { crate::terminal::trace(&format!("host->views end {name}")); }
+        delivered
     }
 }
 

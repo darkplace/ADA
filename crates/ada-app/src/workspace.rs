@@ -280,7 +280,6 @@ pub fn validate_chain_in(
                 key_required: p.key_required,
                 default_model: String::new(),
                 models: Vec::new(),
-                efforts: Vec::new(),
                 context_tokens: None,
                 session_header: p.session_header,
             })

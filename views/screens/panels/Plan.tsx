@@ -12,7 +12,18 @@ import {
   type TreeItem,
 } from "nsh/base";
 import { currentTask, generateTaskPlan, isGeneratingPlan, planGenerateError } from "../../chat";
-import { fmtDate, fmtInt } from "../../format";
+import { fmtInt, fmtTokens } from "../../format";
+import {
+  goalAuditExperienceOff,
+  goalAuditFor,
+  goalAuditMeta,
+  goalAuditOutcome,
+  goalAuditPending,
+  goalAuditReason,
+  goalAuditStatusReason,
+  goalAuditVerdict,
+  type GoalAuditState,
+} from "../../goal-audit";
 import { GLYPH_SIZE, Glyph } from "../../glyph";
 import type { IconName } from "../../icons";
 import { onPanelLeave } from "../../panels";
@@ -24,10 +35,12 @@ import {
   type PlanSection,
   type PlanStepState,
 } from "../../plan-progress";
-import { selectedTaskId, t } from "../../store";
+import { openChatExperience, selectedTaskId, t } from "../../store";
+import { openGoalEdit } from "../../taskview";
 import { BAR_INDICATOR, BAR_TRACK, Ring } from "../../ui/data";
-import { ActionButton, DISABLED, FOCUS, fill, round, scopedTrack } from "../../ui/kit";
+import { ActionButton, DISABLED, FOCUS, HintBox, fill, round, scopedTrack } from "../../ui/kit";
 import { Badge, CollapsibleSection, EmptyState, ErrorBanner, Fact, GoalBadge, StateBadge } from "../../ui/surfaces";
+import { stateText } from "../chat/TurnStatus";
 import { PhaseBadge, PipelinePlan } from "./PipelinePlan";
 import { NoContext, PANEL_SCROLLBAR } from "./parts";
 
@@ -44,9 +57,18 @@ const GOAL_STATUS_KEYS: Record<string, string> = {
 const STEP_MARK: Record<StepState, { icon: IconName; tone: "success" | "primary" | "destructive" | "neutral" }> = {
   done: { icon: "CheckCircle2", tone: "success" },
   running: { icon: "Loader2", tone: "primary" },
+  paused: { icon: "Pause", tone: "neutral" },
   failed: { icon: "XCircle", tone: "destructive" },
   pending: { icon: "Circle", tone: "neutral" },
 };
+
+/** The visible label of a step state: paused uses its own key; the rest keep `state.<state>`. */
+const stepStateText = (state: StepState): string => (state === "paused" ? t("task.stepPaused") : t(`state.${state}`));
+
+const ROW_INSET = "px-2";
+const SUMMARY_RING_SIZE = 30;
+const SECTION_RING_SIZE = 24;
+const STEP_TEXT_STATES: readonly StepState[] = ["running", "paused", "failed"];
 
 const openStepIds = signal<string[]>([]);
 const expandedPhases = signal<string[]>(["phase:current"]);
@@ -60,11 +82,11 @@ function StepCheckbox(props: { state: StepState; title: string }) {
   const mixed = () => props.state === "running";
   return (
     <Checkbox
-      accessibilityLabel={props.title}
+      accessibilityLabel={`${props.title} ${stepStateText(props.state)}`}
       checked={checked()}
       indeterminate={mixed()}
       disabled
-      class="shrink-0 flex-row items-center pt-0.5"
+      class="shrink-0 flex-row items-center"
       indicatorClass={`size-4 items-center justify-center border border-border bg-input checked:border-primary checked:bg-primary indeterminate:border-primary indeterminate:bg-primary/20 ${round("chip")}`}
       indicator={
         checked() ? (
@@ -100,21 +122,24 @@ function GenerateButton(props: { taskId: string; regenerate?: boolean; small?: b
 
 function Summary(props: { taskId: string; plan: PlanProgress }) {
   const plan = () => props.plan;
-  const failed = () => plan().sections.reduce((count, section) => count + section.steps.filter((step) => step.state === "failed").length, 0);
-  const pending = () => plan().total - plan().done - plan().running - failed();
+  const pending = () => plan().total - plan().done - plan().running - plan().paused - plan().failed;
   return (
-    <View accessibilityLabel="plan-summary" class="flex-row items-center gap-3 border-b border-border/60 pb-3">
+    <View accessibilityLabel="plan-summary" class="flex-row items-center gap-2 border-b border-border/60 pb-2">
       <Ring
         ratio={plan().total === 0 ? 0 : plan().done / plan().total}
-        size={54}
+        size={SUMMARY_RING_SIZE}
         tone={plan().total > 0 && plan().done === plan().total ? "success" : "primary"}
         text={`${plan().done}/${plan().total}`}
         label={`${plan().done}/${plan().total} ${t("task.stepDone")}`}
+        textClass="text-xs font-medium tabular-nums text-foreground"
       />
-      <View class="min-w-0 flex-1 gap-1.5">
+      <View class="min-w-0 flex-1 gap-1">
         <View class="flex-row items-center justify-between gap-2">
-          <Text class="text-xs font-medium text-foreground">{t("panel.plan")}</Text>
-          <View class="flex-row items-center gap-2">
+          <Text class="min-w-0 truncate text-xs font-medium text-foreground">{t("panel.plan")}</Text>
+          <View class="shrink-0 flex-row items-center gap-1">
+            {!plan().active && plan().taskState !== "" ? (
+              <StateBadge state={plan().taskState} text={stateText(plan().taskState)} />
+            ) : null}
             <Text class="font-mono text-xs font-semibold tabular-nums text-foreground">{`${plan().pct}%`}</Text>
             {props.taskId === "" ? null : <GenerateButton taskId={props.taskId} regenerate small />}
           </View>
@@ -132,8 +157,9 @@ function Summary(props: { taskId: string; plan: PlanProgress }) {
         )}
         <View class="flex-row flex-wrap gap-1">
           {plan().running > 0 ? <Badge tone="primary" text={`${t("task.stepRunning")} ${plan().running}`} /> : null}
+          {plan().paused > 0 ? <Badge tone="neutral" text={`${t("task.stepPaused")} ${plan().paused}`} /> : null}
           {pending() > 0 ? <Badge text={`${t("task.stepPending")} ${pending()}`} /> : null}
-          {failed() > 0 ? <Badge tone="bad" text={`${t("task.stepFailed")} ${failed()}`} /> : null}
+          {plan().failed > 0 ? <Badge tone="bad" text={`${t("task.stepFailed")} ${plan().failed}`} /> : null}
         </View>
       </View>
     </View>
@@ -143,37 +169,34 @@ function Summary(props: { taskId: string; plan: PlanProgress }) {
 function SectionHeader(props: { section: PlanSection; index: number }) {
   const section = () => props.section;
   const complete = () => section().total > 0 && section().done === section().total;
+  const status = (): { tone: "primary" | "neutral" | "bad"; text: string } | null =>
+    section().running > 0
+      ? { tone: "primary", text: `${t("task.stepRunning")} ${section().running}` }
+      : section().paused > 0
+        ? { tone: "neutral", text: `${t("task.stepPaused")} ${section().paused}` }
+        : section().failed > 0
+          ? { tone: "bad", text: `${t("task.stepFailed")} ${section().failed}` }
+          : null;
+  const stateLabel = (): string => status()?.text ?? (complete() ? t("state.done") : t("state.pending"));
   return (
-    <View class="gap-1.5" accessibilityLabel={`plan-section ${props.index + 1}`}>
-      <View class="flex-row items-center gap-2">
-        <Ring
-          ratio={section().total === 0 ? 0 : section().done / section().total}
-          size={34}
-          tone={complete() ? "success" : "primary"}
-          text={`${section().done}/${section().total}`}
-          label={`${section().title} ${section().done}/${section().total}`}
-          textClass="text-xs font-semibold tabular-nums text-foreground"
-        />
-        <View class="min-w-0 flex-1 gap-1">
-          <View class="flex-row items-center justify-between gap-2">
-            <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{section().title}</Text>
-            <Text class="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">
-              {fill(t("task.planStepsCount"), { done: section().done, total: section().total })}
-            </Text>
-          </View>
-          <Progress
-            accessibilityLabel={`plan-section-progress ${props.index + 1}`}
-            value={section().pct}
-            trackClass={BAR_TRACK}
-            indicatorClass={BAR_INDICATOR}
-          />
-        </View>
-        {section().running > 0 ? (
-          <Badge tone="primary" text={`${t("task.stepRunning")} ${section().running}`} />
-        ) : complete() ? (
-          <Badge tone="ok" text={t("state.done")} />
-        ) : null}
-      </View>
+    <View class={`flex-row items-center gap-2 py-1.5 ${ROW_INSET}`} accessibilityLabel={`plan-section ${props.index + 1}`}>
+      <Ring
+        ratio={section().total === 0 ? 0 : section().done / section().total}
+        size={SECTION_RING_SIZE}
+        tone={complete() ? "success" : "primary"}
+        text=""
+        label={`${section().title} ${section().done}/${section().total} ${stateLabel()}`}
+        textClass="text-xs tabular-nums text-foreground"
+      />
+      <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{section().title}</Text>
+      <Text class="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{`${section().done}/${section().total}`}</Text>
+      <Progress
+        accessibilityLabel={`plan-section-progress ${props.index + 1}`}
+        value={section().pct}
+        trackClass={`${BAR_TRACK} w-12 shrink-0`}
+        indicatorClass={BAR_INDICATOR}
+      />
+      {status() === null ? null : <Badge tone={status()!.tone} text={status()!.text} />}
     </View>
   );
 }
@@ -200,20 +223,18 @@ function SectionSteps(props: { taskId: string; section: PlanSection; sectionInde
             <AccordionHeader level={3}>
               <AccordionTrigger
                 accessibilityLabel={stepLabel(index)}
-                class={`w-full flex-row items-start gap-2 px-1.5 py-2 text-start hover:bg-accent/40 ${FOCUS} ${DISABLED} ${round("control")}`}
+                class={`w-full flex-row items-center gap-2 py-1.5 ${ROW_INSET} text-start hover:bg-accent/40 ${FOCUS} ${DISABLED} ${round("control")}`}
               >
-                <StepCheckbox state={step.state} title={step.title} />
-                <View class="pt-0.5">
+                <View class="shrink-0 items-center" accessibilityLabel={`${step.title} ${stepStateText(step.state)}`}>
                   <Glyph name={mark.icon} size={GLYPH_SIZE.action} tone={mark.tone} />
                 </View>
-                <Text class="min-w-0 flex-1 text-xs leading-snug text-foreground">{step.title}</Text>
-                <StateBadge state={step.state} text={t(`state.${step.state}`)} />
+                <Text class="min-w-0 flex-1 truncate text-xs text-foreground">{step.title}</Text>
+                {STEP_TEXT_STATES.includes(step.state) ? <StateBadge state={step.state} text={stepStateText(step.state)} /> : null}
               </AccordionTrigger>
             </AccordionHeader>
             <AccordionPanel reveal accessibilityLabel={step.title}>
-              <View class="flex-row items-center justify-between px-7 pb-2 pt-0.5" accessibilityLabel={detailLabel(index)}>
+              <View class={`py-1 ${ROW_INSET}`} accessibilityLabel={detailLabel(index)}>
                 <Text class="text-xs tabular-nums text-muted-foreground">{fill(t("task.stepOrder"), { n: index + 1 })}</Text>
-                <Text class="font-mono text-xs text-muted-foreground">{t(`state.${step.state}`)}</Text>
               </View>
             </AccordionPanel>
           </AccordionItem>
@@ -228,7 +249,7 @@ function PlanSections(props: { taskId: string; plan: PlanProgress }) {
     <View class="gap-2" accessibilityLabel="plan-sections">
       <Text class="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t("task.planSections")}</Text>
       {props.plan.sections.map((section, index) => (
-        <View class="gap-1.5" accessibilityLabel={`plan-section-block ${index + 1}`}>
+        <View class="gap-1" accessibilityLabel={`plan-section-block ${index + 1}`}>
           <SectionHeader section={section} index={index} />
           <SectionSteps taskId={props.taskId} section={section} sectionIndex={index} />
         </View>
@@ -296,10 +317,49 @@ function Meter(props: { label: string; value: string; ratio: number | null; test
   );
 }
 
+function GoalAudit(props: { state: GoalAuditState }) {
+  const state = () => props.state;
+  const outcome = () => goalAuditOutcome(state());
+  const verdict = () => goalAuditVerdict(state());
+  const pending = () => goalAuditPending(state());
+  const status = () => goalAuditStatusReason(state());
+  const reason = () => goalAuditReason(state());
+  const meta = () => goalAuditMeta(state());
+  const experienceOff = () => goalAuditExperienceOff(state());
+  return (
+    <View class="gap-1" accessibilityLabel="plan-audit-state">
+      {outcome() === "" ? null : <Text class="text-sm font-medium text-foreground" accessibilityLabel="plan-audit-outcome">{outcome()}</Text>}
+      {verdict() === "" ? null : <Text class="text-sm text-foreground" accessibilityLabel="plan-audit-verdict">{verdict()}</Text>}
+      {pending() === "" ? null : <Text class="text-sm text-muted-foreground" accessibilityLabel="plan-audit-pending">{pending()}</Text>}
+      {status() === "" ? null : <Text class="text-sm text-muted-foreground" accessibilityLabel="plan-audit-status">{status()}</Text>}
+      {reason() === "" ? null : <Text class="text-sm text-foreground" accessibilityLabel="plan-audit-reason">{reason()}</Text>}
+      {experienceOff() ? (
+        <View class="flex-row flex-wrap items-center gap-2 pt-0.5" accessibilityLabel="plan-audit-enable">
+          <View
+            accessibilityLabel="plan-audit-enable-inference"
+            tooltip={<HintBox text={t("goal.auditEnablePath")} wide />}
+            class="shrink-0 items-center"
+          >
+            <ActionButton
+              icon="Settings"
+              label={t("goal.auditEnableAction")}
+              accessibilityLabel="plan-audit-enable-inference-button"
+              small
+              onPress={openChatExperience}
+            />
+          </View>
+        </View>
+      ) : null}
+      {meta() === "" ? null : <Text class="text-xs tabular-nums text-muted-foreground" accessibilityLabel="plan-audit-when">{meta()}</Text>}
+    </View>
+  );
+}
+
 function GoalCard() {
   const goal = () => currentTask()?.goal ?? null;
   const status = () => goal()?.status ?? "active";
   const plan = () => planFor(selectedTaskId() ?? "");
+  const audit = () => goalAuditFor(selectedTaskId() ?? "", goal());
   return (
     <View class="gap-2.5 border-t border-border/60 pt-3" accessibilityLabel="plan-goal">
       <View class="flex-row items-center gap-2">
@@ -332,8 +392,8 @@ function GoalCard() {
           label={t("task.tokens")}
           value={
             (goal()?.tokenBudget ?? 0) > 0
-              ? `${fmtInt(goal()?.tokensUsed ?? 0)} / ${fmtInt(goal()?.tokenBudget ?? 0)}`
-              : t("task.goalNoBudget").replace("{used}", fmtInt(goal()?.tokensUsed ?? 0))
+              ? `${fmtTokens(goal()?.tokensUsed ?? 0)} / ${fmtTokens(goal()?.tokenBudget ?? 0)}`
+              : t("task.goalNoBudget").replace("{used}", fmtTokens(goal()?.tokensUsed ?? 0))
           }
           ratio={(goal()?.tokenBudget ?? 0) > 0 ? planPercent(goal()?.tokensUsed ?? 0, goal()?.tokenBudget ?? 0) : null}
           testId="plan-token-progress"
@@ -355,19 +415,7 @@ function GoalCard() {
         </View>
       ) : null}
       <CollapsibleSection title={t("task.goalLastAudit")} defaultOpen label="plan-audit" contentClass="gap-1 border-t border-border/60 p-2.5">
-        {goal()?.lastAudit === undefined ? (
-          <Text class="text-sm text-muted-foreground">{t("task.goalAuditEmpty")}</Text>
-        ) : (
-          <View class="gap-1">
-            <Text class="text-xs tabular-nums text-muted-foreground">
-              {`${fmtDate(goal()?.lastAudit?.at ?? 0)} · ${goal()?.lastAudit?.model ?? ""}`}
-            </Text>
-            <Text class="text-sm text-foreground">
-              {`${t("task.progress")}: ${goal()?.lastAudit?.progress === true ? t("common.yes") : t("common.no")} · ${t("goal.status.complete")}: ${goal()?.lastAudit?.complete === true ? t("common.yes") : t("common.no")}`}
-            </Text>
-            <Text class="text-sm text-foreground">{goal()?.lastAudit?.reason ?? ""}</Text>
-          </View>
-        )}
+        <GoalAudit state={audit()} />
       </CollapsibleSection>
     </View>
   );
@@ -389,7 +437,6 @@ export function Plan() {
       accessibilityLabel="panel-body-plan"
       ref={track("dock-body:plan")}
     >
-      <Text class="text-xs leading-snug text-muted-foreground">{t("ux.rebuild.planSubtitle")}</Text>
       {appKind(project()) !== null ? (
         <View class="gap-2">
           <PhaseTree stages={project()!.pipeline} />
@@ -410,7 +457,23 @@ export function Plan() {
           {plan().total > 0 ? <PlanSections taskId={taskId()} plan={plan()} /> : null}
           {hasGoal() ? (
             <GoalCard />
-          ) : plan().total === 0 ? (
+          ) : (
+            <View class="gap-2.5 border-t border-border/60 pt-3" accessibilityLabel="plan-goal">
+              <EmptyState
+                icon="Target"
+                text={t("tvGoalEmpty")}
+                label="plan-goal-empty"
+                action={{
+                  label: t("task.setGoal"),
+                  icon: "Target",
+                  accessibilityLabel: "plan-goal-set",
+                  hint: t("task.setGoal"),
+                  onPress: openGoalEdit,
+                }}
+              />
+            </View>
+          )}
+          {!hasGoal() && plan().total === 0 ? (
             <EmptyState
               icon="ListTodo"
               text={t("task.noPlan")}

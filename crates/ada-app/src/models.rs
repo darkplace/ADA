@@ -8,7 +8,7 @@
 //! stay empty instead of falling back to stale hardcoded values.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ada_store::Keyring;
 use serde::{Deserialize, Serialize};
@@ -25,8 +25,10 @@ pub const CACHE_FILE: &str = "models-cache.json";
 /// with paid models) are repopulated with the anonymous fallback; version 6 adds the detected
 /// endpoint URL per provider so a stale cache cannot authorize a changed/missing endpoint;
 /// version 8 drops id-based free inference: free/tier metadata comes only from the provider payload
-/// (explicit `free`/`is_free` flag, zero cost) or `commandcode --list-models` FREE lines.
-pub const CATALOG_VERSION: u32 = 8;
+/// (explicit `free`/`is_free` flag, zero cost) or `commandcode --list-models` FREE lines;
+/// version 9 adds per-model max output tokens and drops caches that may carry flattened
+/// provider-wide effort lists.
+pub const CATALOG_VERSION: u32 = 9;
 /// Public official catalog of model metadata (context and reasoning effort levels).
 pub const CATALOG_URL: &str = "https://models.dev/api.json";
 /// Public catalog of OpenCode Zen models (the chat endpoint is `inference/openai/v1`).
@@ -37,6 +39,11 @@ const CLI_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 pub const CACHE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
 const ENDPOINT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound for one optional per-model metadata probe route.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+/// Total time budget for the optional per-model probes of one refresh; routes not reached in
+/// time stay undeclared instead of delaying a successful listing.
+const PROBE_BUDGET: Duration = Duration::from_secs(8);
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ENDPOINT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CATALOG_BYTES: u64 = 16 * 1024 * 1024;
@@ -80,6 +87,13 @@ pub struct ProviderModelData {
     /// model id -> declared capabilities (only when declared).
     #[serde(default)]
     pub caps: BTreeMap<String, ModelCaps>,
+    /// model id -> declared max output tokens (only when the source declares it).
+    #[serde(default)]
+    pub max_outputs: BTreeMap<String, u64>,
+    /// Internal probe fact: authenticated catalog request was rejected (free-tier fallback may
+    /// still have returned public free metadata). Never serialized to the cache.
+    #[serde(skip)]
+    pub(crate) auth_rejected: Option<u16>,
 }
 
 /// Runtime model catalog: provider -> models, plus per-model context and effort metadata.
@@ -103,6 +117,8 @@ pub struct ModelCatalog {
     pub free: BTreeMap<String, BTreeMap<String, bool>>,
     #[serde(default)]
     pub caps: BTreeMap<String, BTreeMap<String, ModelCaps>>,
+    #[serde(default)]
+    pub max_outputs: BTreeMap<String, BTreeMap<String, u64>>,
     /// Provider id -> normalized base URL of the last successful live detection that produced
     /// `models`. An entry only authorizes availability for that same configured endpoint.
     #[serde(default)]
@@ -119,6 +135,7 @@ impl Default for ModelCatalog {
             efforts: BTreeMap::new(),
             free: BTreeMap::new(),
             caps: BTreeMap::new(),
+            max_outputs: BTreeMap::new(),
             endpoints: BTreeMap::new(),
         }
     }
@@ -152,6 +169,7 @@ impl ModelCatalog {
             catalog.efforts.clear();
             catalog.free.clear();
             catalog.caps.clear();
+            catalog.max_outputs.clear();
             catalog.endpoints.clear();
             catalog.version = CATALOG_VERSION;
         }
@@ -215,6 +233,7 @@ impl ModelCatalog {
         self.efforts.remove(provider);
         self.free.remove(provider);
         self.caps.remove(provider);
+        self.max_outputs.remove(provider);
         self.endpoints.remove(provider);
     }
 
@@ -244,30 +263,18 @@ impl ModelCatalog {
         self.caps.get(provider).and_then(|models| models.get(model))
     }
 
-    /// Per-model efforts with the provider's user-declared list as fallback (custom providers).
-    pub fn efforts_or_provider(
-        &self,
-        provider: &str,
-        model: &str,
-        provider_efforts: &[String],
-    ) -> Vec<String> {
-        let levels = self.efforts_for(provider, model);
-        if levels.is_empty() {
-            provider_efforts.to_vec()
-        } else {
-            levels
-        }
+    pub fn max_output_for(&self, provider: &str, model: &str) -> Option<u64> {
+        self.max_outputs
+            .get(provider)
+            .and_then(|models| models.get(model))
+            .copied()
     }
 
-    /// The efforts a call may send: only levels declared by the endpoint or provider catalog, or
-    /// the user-declared provider list for a custom provider. No invented fallback levels exist.
-    pub fn declared_efforts(
-        &self,
-        provider: &str,
-        model: &str,
-        provider_efforts: &[String],
-    ) -> Vec<String> {
-        self.efforts_or_provider(provider, model, provider_efforts)
+    /// The efforts a call may send: only levels declared for this exact `(provider, model)` by
+    /// the inspected endpoint sources or the provider metadata catalog. There is no provider-wide
+    /// or synthetic fallback list.
+    pub fn declared_efforts(&self, provider: &str, model: &str) -> Vec<String> {
+        self.efforts_for(provider, model)
     }
 
     /// Provider ids whose models are refreshed: the built-in identity catalog plus the user's
@@ -293,6 +300,8 @@ pub struct ProviderRefresh {
     pub data: ProviderModelData,
     pub fetched_at: Option<i64>,
     pub error: Option<String>,
+    pub credential_source: crate::providers::CredentialSource,
+    pub credential_state: crate::providers::CredentialState,
 }
 
 impl ProviderRefresh {
@@ -320,6 +329,19 @@ impl ProviderRefresh {
         map.insert(
             "caps".into(),
             serde_json::to_value(&self.data.caps).unwrap_or_else(|_| Value::Object(Map::new())),
+        );
+        map.insert(
+            "maxOutputs".into(),
+            serde_json::to_value(&self.data.max_outputs)
+                .unwrap_or_else(|_| Value::Object(Map::new())),
+        );
+        map.insert(
+            "credentialSource".into(),
+            Value::String(self.credential_source.as_str().into()),
+        );
+        map.insert(
+            "credentialState".into(),
+            Value::String(self.credential_state.as_str().into()),
         );
         if let Some(fetched) = self.fetched_at {
             map.insert("fetchedAt".into(), Value::from(fetched));
@@ -388,6 +410,9 @@ fn append_model(data: &mut ProviderModelData, item: &Value) {
     if let Some(caps) = caps_of(item) {
         data.caps.insert(id.to_owned(), caps);
     }
+    if let Some(max_output) = max_output_of(item) {
+        data.max_outputs.insert(id.to_owned(), max_output);
+    }
 }
 
 /// Parses `models.dev/api.json` for the requested provider ids only.
@@ -442,6 +467,9 @@ fn append_model_metadata(data: &mut ProviderModelData, model_id: &str, model: &V
     if let Some(caps) = caps_of(model) {
         data.caps.insert(id.to_owned(), caps);
     }
+    if let Some(max_output) = max_output_of(model) {
+        data.max_outputs.insert(id.to_owned(), max_output);
+    }
 }
 
 /// Whether `model` is free for `provider`: only the provider catalog's explicit free metadata
@@ -450,6 +478,14 @@ fn append_model_metadata(data: &mut ProviderModelData, model_id: &str, model: &V
 pub(crate) fn model_is_free(provider: &str, model: &str, catalog_flag: Option<bool>) -> bool {
     let _ = (provider, model);
     catalog_flag == Some(true)
+}
+
+/// Whether the runtime provider catalog explicitly declares this provider/model free: the
+/// provider payload's `free`/`is_free`/`isFree` flag or all-zero input/output/cache prices parsed
+/// into `ModelCatalog::free`. A missing declaration is never free and no provider/model list is
+/// hardcoded.
+pub(crate) fn declared_free(catalog: &ModelCatalog, provider: &str, model: &str) -> bool {
+    model_is_free(provider, model, catalog.free_for(provider, model))
 }
 
 /// Whether a model is marked free by the provider payload: an explicit boolean `free`/`is_free`/
@@ -481,15 +517,52 @@ fn free_of(item: &Value) -> Option<bool> {
 }
 
 /// Capabilities declared by the catalog: `capabilities.tools.supported`,
-/// `capabilities.reasoning.supported`, and vision from `modalities.input` /
-/// `input_modalities` containing `image`.
+/// `capabilities.reasoning.supported`, capability arrays (`["tools", "thinking", "vision"]`)
+/// and `supported_parameters` flags. Capability flags only mark support; they never synthesize
+/// effort level names.
 fn caps_of(item: &Value) -> Option<ModelCaps> {
+    let supported_parameters: Vec<String> = item
+        .get("supported_parameters")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(|parameter| parameter.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let parameter_flag = |names: &[&str]| {
+        supported_parameters
+            .iter()
+            .any(|parameter| names.iter().any(|name| name == parameter))
+    };
+    let capability_flag = |names: &[&str]| {
+        item.get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter().filter_map(Value::as_str).any(|capability| {
+                    let capability = capability.trim().to_ascii_lowercase();
+                    names.iter().any(|name| *name == capability)
+                })
+            })
+    };
     let tools = item
         .pointer("/capabilities/tools/supported")
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or_else(|| item.pointer("/capabilities/tools").and_then(Value::as_bool))
+        .or_else(|| capability_flag(&["tools"]).then_some(true))
+        .or_else(|| parameter_flag(&["tools", "tool_choice"]).then_some(true));
     let reasoning = item
         .pointer("/capabilities/reasoning/supported")
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.pointer("/capabilities/reasoning")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| capability_flag(&["thinking", "reasoning"]).then_some(true))
+        .or_else(|| {
+            parameter_flag(&["reasoning", "include_reasoning", "reasoning_effort"]).then_some(true)
+        });
     let mut vision = None;
     for pointer in [
         "/modalities/input",
@@ -507,6 +580,9 @@ fn caps_of(item: &Value) -> Option<ModelCaps> {
             }
         }
     }
+    if vision.is_none() && capability_flag(&["vision"]).then_some(true).is_some() {
+        vision = Some(true);
+    }
     let caps = ModelCaps {
         tools,
         reasoning,
@@ -522,11 +598,39 @@ fn context_of(value: &Value) -> Option<u64> {
         value.get("max_context_length"),
         value.get("context_limit"),
         value.get("max_context_tokens"),
+        value.get("max_model_len"),
+        value.get("n_ctx"),
         value.pointer("/limit/context"),
         value.pointer("/top_provider/context_length"),
         value.pointer("/context/length"),
+        value.pointer("/meta/n_ctx_train"),
+        value.pointer("/meta/n_ctx"),
+        value.pointer("/default_generation_settings/n_ctx"),
     ];
     candidates.into_iter().flatten().find_map(token_count)
+}
+
+/// Max output tokens declared by one model object, in documented order. Only the first positive
+/// integer counts; null, zero, negative, strings and context fields are ignored.
+fn max_output_of(value: &Value) -> Option<u64> {
+    let candidates = [
+        value.pointer("/top_provider/max_completion_tokens"),
+        value.pointer("/top_provider/max_output_tokens"),
+        value.get("max_completion_tokens"),
+        value.get("max_output_tokens"),
+        value.get("max_tokens"),
+    ];
+    candidates.into_iter().flatten().find_map(positive_token_count)
+}
+
+fn positive_token_count(value: &Value) -> Option<u64> {
+    let number = value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 1.0 && n.fract() == 0.0)
+            .map(|n| n as u64)
+    })?;
+    (number > 0 && number <= MAX_CONTEXT_TOKENS).then_some(number)
 }
 
 fn token_count(value: &Value) -> Option<u64> {
@@ -572,17 +676,21 @@ fn push_effort_options(levels: &mut Vec<String>, value: Option<&Value>) {
     }
 }
 
-/// Extracts the reasoning effort levels a model declares, from every known provider shape:
-/// `reasoning.supported_efforts` (OpenRouter), `reasoning_options` entries of type `effort`,
-/// `reasoning_efforts` and `efforts`, plus the same fields under `reasoning`/`capabilities`
-/// containers (for example `capabilities.reasoning.supported_efforts`). `reasoning.default_effort`
-/// is only a default, never an extra level. Values are trimmed, restricted to 32 ASCII
-/// alphanumeric/`_`/`-` characters, deduplicated and kept in declaration order.
+/// Extracts the explicit reasoning effort levels a model declares, from every known provider
+/// shape: `reasoning.supported_efforts` (OpenRouter), `reasoning_options` entries of type
+/// `effort`, `reasoning_efforts` and `efforts`, plus the same fields under `reasoning`/
+/// `capabilities`/`capabilities.reasoning` containers (for example
+/// `capabilities.reasoning.supported_efforts`). The first non-empty explicit list wins; a
+/// capability flag (`supported_parameters`, boolean `supported`/`toggle`) never invents levels.
+/// Values are trimmed, restricted to 32 ASCII alphanumeric/`_`/`-` characters, deduplicated and
+/// kept in declaration order.
 fn efforts_of(value: &Value) -> Vec<String> {
-    let mut levels = Vec::new();
     let mut containers = vec![value];
     if let Some(reasoning) = value.get("reasoning") {
         containers.push(reasoning);
+    }
+    if let Some(meta) = value.get("meta") {
+        containers.push(meta);
     }
     if let Some(capabilities) = value.get("capabilities") {
         containers.push(capabilities);
@@ -591,28 +699,33 @@ fn efforts_of(value: &Value) -> Vec<String> {
         }
     }
     for container in &containers {
+        let mut levels = Vec::new();
         let field = container.get("supported_efforts");
         let field = field.or_else(|| container.get("supportedEfforts"));
         push_effort_values(&mut levels, field);
-        push_effort_values(&mut levels, container.get("effort"));
-    }
-    for container in &containers {
-        push_effort_options(&mut levels, container.get("reasoning_options"));
-        push_effort_options(&mut levels, container.get("reasoningOptions"));
-    }
-    for container in &containers {
-        push_effort_values(&mut levels, container.get("reasoning_efforts"));
-        push_effort_values(&mut levels, container.get("reasoningEfforts"));
-    }
-    for container in &containers {
-        push_effort_values(&mut levels, container.get("efforts"));
-    }
-    for container in &containers {
-        if container.get("toggle").and_then(Value::as_bool) == Some(true) {
-            sanitize_effort(&mut levels, "none");
+        if levels.is_empty() {
+            push_effort_values(&mut levels, container.get("effort"));
+        }
+        if levels.is_empty() {
+            push_effort_values(&mut levels, container.get("reasoning_efforts"));
+        }
+        if levels.is_empty() {
+            push_effort_values(&mut levels, container.get("reasoningEfforts"));
+        }
+        if levels.is_empty() {
+            push_effort_values(&mut levels, container.get("efforts"));
+        }
+        if levels.is_empty() {
+            push_effort_options(&mut levels, container.get("reasoning_options"));
+        }
+        if levels.is_empty() {
+            push_effort_options(&mut levels, container.get("reasoningOptions"));
+        }
+        if !levels.is_empty() {
+            return levels;
         }
     }
-    levels
+    Vec::new()
 }
 
 /// Builds the actionable message for a rejected endpoint request, keeping the status code for
@@ -695,6 +808,7 @@ where
 {
     let free_tier = free_tier_provider(provider);
     let key = key.map(str::trim).filter(|k| !k.is_empty());
+    let mut rejected_status = None;
     if let Some(key) = key {
         match request(url, Some(key)) {
             Ok((status, text)) if (200..300).contains(&status) => {
@@ -702,8 +816,8 @@ where
             }
             Ok((status, _)) if free_tier && (status == 401 || status == 403) => {
                 // A stale credential gets only free-catalog metadata from the public fallback.
-                // This never authorizes chat: OpenCode free models are CLI-routed-only and the
-                // snapshot decides what a provider/key/CLI route actually unlocks.
+                // The credential rejection is returned beside it; it never authorizes chat.
+                rejected_status = Some(status);
             }
             Ok((status, _)) if status == 401 || status == 403 => {
                 return Err(auth_error_message(provider, status));
@@ -717,11 +831,13 @@ where
     match request(url, None) {
         Ok((status, text)) if (200..300).contains(&status) => {
             let data = parse_models_payload(&text);
-            if free_tier {
-                Ok(restrict_to_free(data))
+            let mut data = if free_tier {
+                restrict_to_free(data)
             } else {
-                Ok(data)
-            }
+                data
+            };
+            data.auth_rejected = rejected_status;
+            Ok(data)
         }
         Ok((status, _)) if status == 401 || status == 403 => {
             Err(auth_error_message(provider, status))
@@ -731,15 +847,436 @@ where
     }
 }
 
-/// Fetches `<base>/models` from the unified provider detector. `Authorization` is sent only when
-/// a key is configured; no placeholder key is invented.
+/// Fetches `<base>/models` from the unified provider detector and probes every documented
+/// optional per-model metadata route the endpoint exposes. `Authorization` is sent only when a
+/// key is configured; no placeholder key is invented. Optional route failures are undeclared and
+/// never fail the refresh.
 pub(crate) fn fetch_provider_endpoint_models(
     provider: &str,
     base_url: &str,
     key: Option<&str>,
 ) -> Result<ProviderModelData, String> {
     let url = provider_models_url(provider, base_url)?;
-    fetch_provider_catalog_with(provider, &url, key, request_catalog)
+    let mut data = fetch_provider_catalog_with(provider, &url, key, request_catalog)?;
+    let base = normalized_endpoint_base(provider, base_url).unwrap_or_else(|_| base_url.to_owned());
+    probe_endpoint_metadata(&base, key, &mut data);
+    Ok(data)
+}
+
+/// One model's declared metadata gathered from a metadata object.
+#[derive(Debug, Clone, Default)]
+struct ModelMeta {
+    context: Option<u64>,
+    efforts: Vec<String>,
+    free: Option<bool>,
+    caps: ModelCaps,
+    max_output: Option<u64>,
+}
+
+impl ModelMeta {
+    fn from_value(value: &Value) -> Self {
+        Self {
+            context: context_of(value),
+            efforts: efforts_of(value),
+            free: free_of(value),
+            caps: caps_of(value).unwrap_or_default(),
+            max_output: max_output_of(value),
+        }
+    }
+
+    fn merge_first(&mut self, other: &ModelMeta) {
+        self.context = self.context.or(other.context);
+        if self.efforts.is_empty() {
+            self.efforts = other.efforts.clone();
+        }
+        self.free = self.free.or(other.free);
+        self.caps.tools = self.caps.tools.or(other.caps.tools);
+        self.caps.reasoning = self.caps.reasoning.or(other.caps.reasoning);
+        self.caps.vision = self.caps.vision.or(other.caps.vision);
+        self.max_output = self.max_output.or(other.max_output);
+    }
+}
+
+/// Merges a probed declaration into `data`, keeping any value the primary payload or an earlier
+/// probe already declared (first inspected source wins; no union, no fallback).
+fn merge_meta_into(data: &mut ProviderModelData, model: &str, meta: &ModelMeta) {
+    if !data.contexts.contains_key(model) {
+        if let Some(context) = meta.context {
+            data.contexts.insert(model.to_owned(), context);
+        }
+    }
+    if data
+        .efforts
+        .get(model)
+        .is_none_or(|levels| levels.is_empty())
+        && !meta.efforts.is_empty()
+    {
+        data.efforts.insert(model.to_owned(), meta.efforts.clone());
+    }
+    if !data.max_outputs.contains_key(model) {
+        if let Some(max_output) = meta.max_output {
+            data.max_outputs.insert(model.to_owned(), max_output);
+        }
+    }
+    if !data.free.contains_key(model) {
+        if let Some(free) = meta.free {
+            data.free.insert(model.to_owned(), free);
+        }
+    }
+    if !meta.caps.is_empty() {
+        let entry = data.caps.entry(model.to_owned()).or_default();
+        entry.tools = entry.tools.or(meta.caps.tools);
+        entry.reasoning = entry.reasoning.or(meta.caps.reasoning);
+        entry.vision = entry.vision.or(meta.caps.vision);
+    }
+}
+
+fn fetch_probe(
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+    key: Option<&str>,
+) -> Result<(u16, String), String> {
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        headers.push(("Authorization", format!("Bearer {key}")));
+    }
+    http(method, url, &headers, body, PROBE_TIMEOUT, MAX_ENDPOINT_BYTES)
+}
+
+/// Strip a trailing `/v1` so the native runtime routes on the same host can be probed.
+fn endpoint_root(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.len() >= 3 && trimmed[trimmed.len() - 3..].eq_ignore_ascii_case("/v1") {
+        trimmed[..trimmed.len() - 3]
+            .trim_end_matches('/')
+            .to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn encode_path_model(model: &str) -> String {
+    let mut out = String::new();
+    for byte in model.bytes() {
+        let plain = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':');
+        if plain {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+const METADATA_FIELDS: [&str; 35] = [
+    "supported_efforts",
+    "supportedEfforts",
+    "effort",
+    "reasoning_efforts",
+    "reasoningEfforts",
+    "efforts",
+    "reasoning_options",
+    "reasoningOptions",
+    "reasoning",
+    "capabilities",
+    "max_completion_tokens",
+    "max_output_tokens",
+    "max_tokens",
+    "top_provider",
+    "context_length",
+    "context_window",
+    "max_context_length",
+    "context_limit",
+    "max_context_tokens",
+    "max_model_len",
+    "n_ctx",
+    "limit",
+    "free",
+    "is_free",
+    "isFree",
+    "cost",
+    "supported_parameters",
+    "model_info",
+    "meta",
+    "modalities",
+    "input_modalities",
+    "default_generation_settings",
+    "parameters",
+    "toggle",
+    "supported",
+];
+
+fn has_metadata_fields(map: &Map<String, Value>) -> bool {
+    METADATA_FIELDS.iter().any(|field| map.contains_key(*field))
+}
+
+fn item_identifiers(item: &Value) -> Vec<&str> {
+    ["id", "model", "name"]
+        .into_iter()
+        .filter_map(|field| item.get(field).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn item_matches_model(item: &Value, model: &str) -> bool {
+    item_identifiers(item).iter().any(|id| *id == model)
+}
+
+/// Collects metadata-bearing objects from an optional per-model route response. A `data`/`models`
+/// array only contributes entries for `model`; targeted detail/endpoint objects contribute their
+/// metadata fields.
+fn collect_metadata_objects<'a>(
+    value: &'a Value,
+    model: &str,
+    out: &mut Vec<&'a Value>,
+    depth: usize,
+) {
+    if depth > 6 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_metadata_objects(item, model, out, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["data", "models"] {
+                if let Some(child) = map.get(key) {
+                    match child {
+                        Value::Array(items) => {
+                            for item in items {
+                                if item_matches_model(item, model) {
+                                    collect_metadata_objects(item, model, out, depth + 1);
+                                }
+                            }
+                        }
+                        Value::Object(_) => collect_metadata_objects(child, model, out, depth + 1),
+                        _ => {}
+                    }
+                }
+            }
+            for key in ["endpoints", "items"] {
+                if let Some(items) = map.get(key).and_then(Value::as_array) {
+                    for item in items {
+                        collect_metadata_objects(item, model, out, depth + 1);
+                    }
+                }
+            }
+            if let Some(model_info) = map.get("model_info") {
+                collect_metadata_objects(model_info, model, out, depth + 1);
+            }
+            if let Some(meta) = map.get("meta") {
+                collect_metadata_objects(meta, model, out, depth + 1);
+            }
+            if has_metadata_fields(map) {
+                out.push(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_response_metadata(data: &mut ProviderModelData, model: &str, value: &Value) {
+    let mut objects = Vec::new();
+    collect_metadata_objects(value, model, &mut objects, 0);
+    let mut meta = ModelMeta::default();
+    for object in objects {
+        meta.merge_first(&ModelMeta::from_value(object));
+    }
+    merge_meta_into(data, model, &meta);
+}
+
+/// Ollama `model_info` declares context under architecture-prefixed keys (`<arch>.context_length`).
+fn model_info_context(value: &Value) -> Option<u64> {
+    let info = value.get("model_info")?.as_object()?;
+    info.iter().find_map(|(key, value)| {
+        let key = key.to_ascii_lowercase();
+        let declared = key == "context_length"
+            || key.ends_with(".context_length")
+            || key == "context_window"
+            || key.ends_with(".context_window");
+        declared.then(|| token_count(value)).flatten()
+    })
+}
+
+fn parameters_context(parameters: &str) -> Option<u64> {
+    for line in parameters.lines() {
+        let mut tokens = line.split_whitespace();
+        if tokens.next() == Some("num_ctx") {
+            if let Some(context) = tokens.next().and_then(|value| value.parse::<u64>().ok()) {
+                if context > 0 && context <= MAX_CONTEXT_TOKENS {
+                    return Some(context);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn apply_show_response(data: &mut ProviderModelData, model: &str, show: &Value) {
+    let mut meta = ModelMeta::from_value(show);
+    if let Some(info) = show.get("model_info") {
+        meta.merge_first(&ModelMeta::from_value(info));
+        meta.context = meta.context.or_else(|| model_info_context(show));
+    }
+    if meta.context.is_none() {
+        meta.context = show
+            .get("parameters")
+            .and_then(Value::as_str)
+            .and_then(parameters_context);
+    }
+    merge_meta_into(data, model, &meta);
+}
+
+struct ProbeState {
+    deadline: Instant,
+    stopped: bool,
+}
+
+fn probe_call<R>(
+    request: &mut R,
+    state: &mut ProbeState,
+    method: &str,
+    url: &str,
+    body: Option<&Value>,
+    key: Option<&str>,
+) -> Option<Value>
+where
+    R: FnMut(&str, &str, Option<&Value>, Option<&str>) -> Result<(u16, String), String>,
+{
+    if state.stopped || Instant::now() >= state.deadline {
+        state.stopped = true;
+        return None;
+    }
+    match request(method, url, body, key) {
+        Ok((status, text)) if (200..300).contains(&status) => serde_json::from_str(&text).ok(),
+        Ok(_) => None,
+        Err(_) => {
+            // An optional route that cannot be reached is undeclared; the overall probe budget
+            // stops further probes when an endpoint is slow or unavailable.
+            None
+        }
+    }
+}
+
+/// Probes documented per-model metadata routes and fields for every listed model, keyed on the
+/// endpoint's response/API shape and never on model names or vendor tables. Optional route
+/// absence, 404/405, timeout or malformed data stays undeclared.
+fn probe_endpoint_metadata_with<R>(
+    base_url: &str,
+    key: Option<&str>,
+    data: &mut ProviderModelData,
+    mut request: R,
+) where
+    R: FnMut(&str, &str, Option<&Value>, Option<&str>) -> Result<(u16, String), String>,
+{
+    if data.models.is_empty() {
+        return;
+    }
+    let models = data.models.clone();
+    let root = endpoint_root(base_url);
+    let base = base_url.trim().trim_end_matches('/').to_owned();
+    let mut state = ProbeState {
+        deadline: Instant::now() + PROBE_BUDGET,
+        stopped: false,
+    };
+
+    // Local runtime shape: Ollama `/api/tags` then `/api/show` per listed model.
+    let tags_url = format!("{root}/api/tags");
+    if let Some(tags) = probe_call(&mut request, &mut state, "GET", &tags_url, None, key) {
+        let tag_items = tags
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut tagged = Vec::new();
+        for item in &tag_items {
+            for id in item_identifiers(item) {
+                if models.iter().any(|model| model == id) && !tagged.iter().any(|seen| seen == id) {
+                    tagged.push(id.to_owned());
+                }
+            }
+        }
+        for model in &tagged {
+            for item in &tag_items {
+                if item_matches_model(item, model) {
+                    apply_response_metadata(data, model, item);
+                }
+            }
+            let show_url = format!("{root}/api/show");
+            let body = serde_json::json!({ "model": model });
+            if let Some(show) =
+                probe_call(&mut request, &mut state, "POST", &show_url, Some(&body), key)
+            {
+                apply_show_response(data, model, &show);
+            }
+        }
+    }
+
+    // llama.cpp `/props` (endpoint-level) plus per-model metadata in its `/v1/models` response.
+    let props_url = format!("{root}/props");
+    if let Some(props) = probe_call(&mut request, &mut state, "GET", &props_url, None, key) {
+        let props_meta = {
+            let mut meta = ModelMeta::from_value(&props);
+            if let Some(settings) = props
+                .pointer("/default_generation_settings")
+                .or_else(|| props.get("default_generation_settings"))
+            {
+                meta.merge_first(&ModelMeta::from_value(settings));
+            }
+            meta
+        };
+        let target = props
+            .get("model")
+            .or_else(|| props.get("model_alias"))
+            .or_else(|| props.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| models.iter().any(|model| model == id))
+            .map(str::to_owned)
+            .or_else(|| (models.len() == 1).then(|| models[0].clone()));
+        if let Some(model) = target {
+            merge_meta_into(data, &model, &props_meta);
+        }
+    }
+
+    // Per-model detail routes documented by OpenAI-compatible servers and OpenRouter. Skipped
+    // when the primary payload already declared both effort levels and max output for a model.
+    for model in &models {
+        let needs_efforts = data
+            .efforts
+            .get(model)
+            .is_none_or(|levels| levels.is_empty());
+        let needs_max = !data.max_outputs.contains_key(model);
+        if !needs_efforts && !needs_max {
+            continue;
+        }
+        let encoded = encode_path_model(model);
+        let endpoints_url = format!("{base}/models/{encoded}/endpoints");
+        if let Some(value) = probe_call(&mut request, &mut state, "GET", &endpoints_url, None, key) {
+            apply_response_metadata(data, model, &value);
+        }
+        let needs_efforts = data
+            .efforts
+            .get(model)
+            .is_none_or(|levels| levels.is_empty());
+        let needs_max = !data.max_outputs.contains_key(model);
+        if needs_efforts || needs_max {
+            let detail_url = format!("{base}/models/{encoded}");
+            if let Some(value) =
+                probe_call(&mut request, &mut state, "GET", &detail_url, None, key)
+            {
+                apply_response_metadata(data, model, &value);
+            }
+        }
+    }
+}
+
+fn probe_endpoint_metadata(base_url: &str, key: Option<&str>, data: &mut ProviderModelData) {
+    probe_endpoint_metadata_with(base_url, key, data, fetch_probe);
 }
 
 fn fetch_models_dev(providers: &[String]) -> Result<BTreeMap<String, ProviderModelData>, String> {
@@ -771,7 +1308,7 @@ fn provider_credentials_with(
     keyring: Option<&dyn Keyring>,
     provider: &str,
     sources: &crate::providers::KeySources,
-) -> (String, bool, Option<String>) {
+) -> (String, bool, Option<crate::providers::ResolvedCredential>) {
     let info = crate::providers::resolve(settings, provider);
     let base_url = info
         .as_ref()
@@ -782,7 +1319,7 @@ fn provider_credentials_with(
         .as_ref()
         .map(|resolved| resolved.id.clone())
         .unwrap_or_else(|| provider.to_owned());
-    let key = crate::providers::configured_key_with_sources(settings, keyring, &account, sources);
+    let key = crate::providers::resolve_credential(settings, keyring, &account, sources);
     (base_url, key_required, key)
 }
 
@@ -800,6 +1337,7 @@ fn restrict_to_free(mut data: ProviderModelData) -> ProviderModelData {
     data.efforts.retain(|model, _| keep.contains(model));
     data.free.retain(|model, _| keep.contains(model));
     data.caps.retain(|model, _| keep.contains(model));
+    data.max_outputs.retain(|model, _| keep.contains(model));
     data
 }
 
@@ -874,7 +1412,7 @@ pub(crate) fn commandcode_cli_free_models(provider: &str) -> BTreeSet<String> {
 enum EndpointPlan {
     Ready {
         base_url: String,
-        key: Option<String>,
+        key: Option<crate::providers::ResolvedCredential>,
     },
     Unavailable(String),
 }
@@ -955,6 +1493,7 @@ fn merge_provider(
     let existing_efforts = catalog.efforts.get(provider).cloned().unwrap_or_default();
     let existing_free = catalog.free.get(provider).cloned().unwrap_or_default();
     let existing_caps = catalog.caps.get(provider).cloned().unwrap_or_default();
+    let existing_max_outputs = catalog.max_outputs.get(provider).cloned().unwrap_or_default();
 
     let endpoint_error = match &endpoint {
         Some(Err(error)) => Some(error.clone()),
@@ -998,6 +1537,7 @@ fn merge_provider(
     let mut efforts = BTreeMap::new();
     let mut free = BTreeMap::new();
     let mut caps = BTreeMap::new();
+    let mut max_outputs = BTreeMap::new();
     for model in &models {
         let context = endpoint_data
             .as_ref()
@@ -1034,13 +1574,21 @@ fn merge_provider(
         if let Some(model_caps) = model_caps {
             caps.insert(model.clone(), model_caps);
         }
+        let max_output = endpoint_data
+            .as_ref()
+            .and_then(|data| data.max_outputs.get(model).copied())
+            .or_else(|| metadata_source.and_then(|meta| meta.max_outputs.get(model).copied()));
+        if let Some(max_output) = max_output {
+            max_outputs.insert(model.clone(), max_output);
+        }
     }
 
     let changed = models != existing_models
         || contexts != existing_contexts
         || efforts != existing_efforts
         || free != existing_free
-        || caps != existing_caps;
+        || caps != existing_caps
+        || max_outputs != existing_max_outputs;
     if changed || !models.is_empty() || endpoint_ok {
         if models.is_empty() {
             catalog.models.remove(provider);
@@ -1067,6 +1615,11 @@ fn merge_provider(
         } else {
             catalog.caps.insert(provider.to_owned(), caps.clone());
         }
+        if max_outputs.is_empty() {
+            catalog.max_outputs.remove(provider);
+        } else {
+            catalog.max_outputs.insert(provider.to_owned(), max_outputs.clone());
+        }
     }
 
     (
@@ -1076,6 +1629,8 @@ fn merge_provider(
             efforts,
             free,
             caps,
+            max_outputs,
+            auth_rejected: None,
         },
         live,
         None,
@@ -1147,6 +1702,7 @@ where
                 || catalog.efforts.contains_key(&provider)
                 || catalog.free.contains_key(&provider)
                 || catalog.caps.contains_key(&provider)
+                || catalog.max_outputs.contains_key(&provider)
             {
                 catalog.clear_provider(&provider);
                 if let Err(save_error) = catalog.save(data_dir) {
@@ -1158,12 +1714,19 @@ where
                 data: ProviderModelData::default(),
                 fetched_at: catalog.fetched_at,
                 error: Some(error),
+                credential_source: crate::providers::CredentialSource::None,
+                credential_state: crate::providers::CredentialState::Missing,
             };
         }
     };
     let (base_url, key) = plan;
     let has_key = key.is_some();
-    let endpoint_result = fetch(&provider, &base_url, key.as_deref()).map(|mut data| {
+    let credential_source = key
+        .as_ref()
+        .map(|credential| credential.source)
+        .unwrap_or(crate::providers::CredentialSource::None);
+    let key_value = key.as_ref().map(|credential| credential.value.as_str());
+    let endpoint_result = fetch(&provider, &base_url, key_value).map(|mut data| {
         let free_ids = cli_free(&provider);
         if !free_ids.is_empty() {
             data = apply_cli_free(data, &free_ids);
@@ -1173,6 +1736,18 @@ where
         }
         data
     });
+    let rejected_status = match &endpoint_result {
+        Ok(data) => data.auth_rejected,
+        Err(error) if has_key => probe_auth_status(error),
+        Err(_) => None,
+    };
+    let credential_state = if rejected_status.is_some() {
+        crate::providers::CredentialState::Rejected
+    } else if has_key {
+        crate::providers::CredentialState::Present
+    } else {
+        crate::providers::CredentialState::Missing
+    };
     let endpoint_has_models = endpoint_result
         .as_ref()
         .is_ok_and(|data| !data.models.is_empty());
@@ -1197,12 +1772,42 @@ where
             eprintln!("ADA: model cache: {save_error}");
         }
     }
+    let error = if live {
+        None
+    } else if let Some(status) = rejected_status {
+        Some(crate::providers::auth_rejection_message(
+            &provider,
+            credential_source,
+            Some(status),
+        ))
+    } else {
+        error
+    };
     ProviderRefresh {
         provider,
         data,
         fetched_at: catalog.fetched_at,
-        error: if live { None } else { error },
+        error,
+        credential_source,
+        credential_state,
     }
+}
+
+/// Parses an auth rejection status from an endpoint probe error (legacy free of the secret).
+fn probe_auth_status(error: &str) -> Option<u16> {
+    for status in [401u16, 403u16] {
+        if error.contains(&format!("HTTP {status}")) {
+            return Some(status);
+        }
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("unauthorized")
+        || lower.contains("authentication")
+        || lower.contains("rejected the api key")
+    {
+        return Some(401);
+    }
+    None
 }
 
 /// Refreshes every scoped provider in the background at startup (or on demand with `force`).
@@ -1252,7 +1857,7 @@ where
     if !force && catalog.is_fresh(now) {
         return catalog;
     }
-    let mut plans: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut plans: Vec<(String, String, Option<crate::providers::ResolvedCredential>)> = Vec::new();
     for provider in &scope {
         if let EndpointPlan::Ready { base_url, key } =
             endpoint_plan_with(settings, keyring, provider, None, sources)
@@ -1270,11 +1875,15 @@ where
     catalog.efforts.retain(|provider, _| eligible.contains(provider));
     catalog.free.retain(|provider, _| eligible.contains(provider));
     catalog.caps.retain(|provider, _| eligible.contains(provider));
+    catalog
+        .max_outputs
+        .retain(|provider, _| eligible.contains(provider));
     catalog.endpoints.retain(|provider, _| eligible.contains(provider));
     let endpoints: Vec<(String, String, Result<ProviderModelData, String>)> = plans
         .iter()
         .map(|(provider, base_url, key)| {
-            let result = fetch(provider, base_url, key.as_deref()).map(|mut data| {
+            let key_value = key.as_ref().map(|credential| credential.value.as_str());
+            let result = fetch(provider, base_url, key_value).map(|mut data| {
                 let free_ids = cli_free(provider);
                 if !free_ids.is_empty() {
                     data = apply_cli_free(data, &free_ids);

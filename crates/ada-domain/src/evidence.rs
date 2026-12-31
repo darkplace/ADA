@@ -26,6 +26,10 @@ pub struct Evidence {
     pub reference: Option<String>,
     pub claim: String,
     pub checked: bool,
+    /// Terminal status of a tool result (`completed`, `failed` or `cancelled`). Absent on older
+    /// rows, which read as completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 impl Evidence {
@@ -39,6 +43,9 @@ impl Evidence {
             EvidenceKind::Address => self.validate_address(),
             EvidenceKind::Rea => self.validate_rea(),
             EvidenceKind::ToolCall => {
+                if self.status.is_some() {
+                    return Err(ValidationError::EvidenceClaim);
+                }
                 let valid = self
                     .reference
                     .as_deref()
@@ -58,7 +65,11 @@ impl Evidence {
                 }
             }
             EvidenceKind::ToolResult => {
-                if self.path.is_empty()
+                let status_ok = self.status.as_deref().is_none_or(|status| {
+                    matches!(status, "completed" | "failed" | "cancelled")
+                });
+                if status_ok
+                    && self.path.is_empty()
                     && self
                         .reference
                         .as_ref()
@@ -100,6 +111,11 @@ impl Evidence {
 
     fn path_ok(&self) -> bool {
         !is_blank(&self.path) && check_len(&self.path, "evidence.path", 500).is_ok()
+    }
+
+    /// The terminal status of a stored tool result (`completed` when the row carries none).
+    pub fn tool_status(&self) -> &str {
+        self.status.as_deref().unwrap_or("completed")
     }
 }
 

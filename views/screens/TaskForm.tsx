@@ -2,9 +2,11 @@ import { Text, View } from "nsh";
 import { ChipGroup, ReadOnlyBlock, SearchableSelect, SwitchField, TextField, modelOptions } from "../ui/inputs";
 import { PermissionPicker } from "../ui/permission-picker";
 import { FormActions, IconButton, InfoHint } from "../ui/kit";
+import { CredentialBadges, CredentialRejectionPanel } from "../ui/credential";
 import { ErrorBanner, Fact, FormError } from "../ui/surfaces";
-import { availableProviderIds, closeForm, form, selectedTask, setTaskField, snapshot, submitForm, taskDraft, t } from "../store";
+import { availableProviderIds, closeForm, form, inheritedTaskProvider, modelOffered, pairForDisplay, pairModelValid, providerCredentialRejected, selectedTask, setTaskField, snapshot, submitForm, taskDraft, t } from "../store";
 import { fetchProviderModels, providerModelsBusy, providerModelsError, providerModelsMap } from "../wave4";
+import type { Provider } from "../types";
 
 // Signals are read inside the JSX only: a component body runs once, the JSX expressions re-run.
 const editing = () => {
@@ -16,16 +18,34 @@ const choices = () => snapshot().choices;
 
 /** New and edit task. Edit shows request, state, result and error read-only. */
 export function TaskForm() {
-  const provider = (): string => d().provider || snapshot().selectedProvider;
+  const projectId = (): string | null => {
+    const open = form();
+    if (open?.kind !== "task") return null;
+    if (open.mode === "create") return open.projectId;
+    return snapshot().tasks.find((row) => row.id === open.id)?.projectId ?? null;
+  };
+  const provider = (): string => d().provider || inheritedTaskProvider(projectId());
+  const providerRow = (): Provider | null =>
+    snapshot().providers.find((row) => row.id === provider()) ?? null;
+  const providerChoices = () => {
+    const current = d().provider;
+    return availableProviderIds(current).filter((id) => {
+      if (id === "" || id === current) return true;
+      const row = snapshot().providers.find((entry) => entry.id === id);
+      return row === undefined || !providerCredentialRejected(row);
+    });
+  };
   const catalog = (): string[] => {
     const id = provider();
     if (id === "") return [];
     const p = snapshot().providers.find((row) => row.id === id);
-    return [...(p?.models ?? []), ...(providerModelsMap()[id] ?? [])];
+    if (p === undefined) return [];
+    return [...(p.models ?? []), ...(providerModelsMap()[id] ?? [])].filter((model) => modelOffered(p, model));
   };
+  const currentModel = (): string => pairForDisplay(provider(), d().model).model;
   const modelChoices = () => [
     { value: "", label: t("common.default", "inherit") },
-    ...modelOptions([catalog()], d().model),
+    ...modelOptions([catalog()], currentModel() !== "" && pairModelValid(provider(), currentModel()) ? currentModel() : undefined),
   ];
   const modelsBusy = (): boolean => provider() !== "" && providerModelsBusy()[provider()] === true;
   const modelsError = (): string | null => (provider() === "" ? null : (providerModelsError()[provider()] ?? null));
@@ -60,10 +80,16 @@ export function TaskForm() {
         field="provider"
         label={t("settings.provider")}
         value={d().provider}
-        options={availableProviderIds(d().provider)}
+        options={providerChoices()}
         clearLabel={t("common.default", "inherit")}
         onChange={(v) => setTaskField("provider", v)}
       />
+      {providerRow() === null || (providerRow()!.credentialSource === undefined && providerRow()!.credentialState === undefined) ? null : (
+        <View class="gap-1">
+          <CredentialBadges provider={() => providerRow()!} labelPrefix={`task ${provider()}`} />
+          <CredentialRejectionPanel provider={() => providerRow()!} label="task-credential-rejected" />
+        </View>
+      )}
       <View class="gap-1">
         <View class="flex-row items-center gap-1">
           <Text class="text-xs text-muted-foreground">{t("settings.model")}</Text>
@@ -74,7 +100,7 @@ export function TaskForm() {
             <SearchableSelect
               openKey="task-model"
               label={t("settings.model")}
-              value={d().model}
+              value={currentModel()}
               options={modelChoices()}
               placeholder={t("integrations.local.modelPlaceholder")}
               onChange={(v) => setTaskField("model", v)}

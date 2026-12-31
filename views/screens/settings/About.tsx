@@ -349,7 +349,7 @@ export function About(props: { initialDiagnosticsOpen?: boolean }) {
               <Image src={adaLogo} accessibilityLabel="ADA" class="size-22 rounded-full" />
               <Text class="text-xs text-muted-foreground">{t("pipeline.aboutIntro")}</Text>
             </View>
-            <Fact label={t("settings.license")} value="MIT · © 2026 lukemotion" />
+            <Fact label={t("settings.license")} value="MIT · © 2027 lukemotion" />
             {LINKS.map((link) => (
               <LinkRow icon={link.icon} label={t(link.label)} url={link.url} />
             ))}

@@ -51,6 +51,8 @@ pub struct RefusalAnswerPost {
     pub runtime: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 struct Pending {

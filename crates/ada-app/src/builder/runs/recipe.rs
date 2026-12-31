@@ -191,7 +191,7 @@ impl Recipe {
                 )
             }
             Self::Game2d => {
-                format!(
+                let mut text = format!(
                     "Type: game2d.\n\
                      Build: target the ADA Game JSON format (level.json) or the chosen 2D engine \
                      inside the workspace; keep sprites, audio and backgrounds next to the level with \
@@ -201,7 +201,12 @@ impl Recipe {
                      ada-game export when available, or a local validator) and exits non-zero on \
                      failure. Never open a game window or leave a process running.\n\
                      Expected outputs: level.json (ADA Game JSON), its assets and any source files."
-                )
+                );
+                if let Some(assets) = crate::prompt_env::game_asset_workspace_block(env) {
+                    text.push_str("\n\n");
+                    text.push_str(&assets);
+                }
+                text
             }
             Self::Api => {
                 format!(

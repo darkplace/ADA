@@ -21,6 +21,7 @@ use ada_store::Keyring;
 use serde_json::Value;
 
 use ada_llm::chat::ChatError;
+use crate::providers::CredentialSource;
 
 /// One endpoint the same request may be replayed against.
 #[derive(Debug, Clone)]
@@ -32,7 +33,7 @@ pub(crate) struct Target {
     pub base_url: String,
     pub api_key: Option<String>,
     /// Origin of `api_key` (metadata only: never dropped for an anonymous retry).
-    pub key_source: Option<crate::providers::KeySource>,
+    pub key_source: Option<CredentialSource>,
     pub model: String,
     /// Free-model classification from the caller's catalog metadata only. OpenCode free models
     /// are CLI-routed-only and never HTTP fallback targets.
@@ -67,8 +68,12 @@ pub(crate) fn orchestrator_targets(
         if info.id == "opencode" && free {
             continue;
         }
-        let configured =
-            crate::providers::configured_key_with_source(settings, Some(keyring), &info.id);
+        let configured = crate::providers::resolve_credential(
+            settings,
+            Some(keyring),
+            &info.id,
+            &crate::providers::KeySources::live(),
+        );
         let key_source = configured.as_ref().map(|key| key.source);
         let api_key = configured.map(|key| key.value);
         let key_required = info.key_required || info.id == "opencode";
@@ -76,7 +81,7 @@ pub(crate) fn orchestrator_targets(
             continue;
         }
         let wanted = choice.effort.unwrap_or(fallback_effort);
-        let declared = catalog.declared_efforts(&info.id, model, &info.efforts);
+        let declared = catalog.declared_efforts(&info.id, model);
         let effort = (wanted != ada_domain::OrchestratorEffort::Default
             && declared.iter().any(|level| level == wanted.as_str()))
         .then(|| wanted.as_str().to_owned());
@@ -126,8 +131,12 @@ pub(crate) fn targets(
     // the provider declares no free model in the runtime catalog, no fallback target is added.
     if let Some(free_model) = catalog.first_free_model("openrouter")
         && !(primary.provider == "openrouter" && primary.model == free_model)
-        && let Some(key) =
-            crate::providers::configured_key_with_source(settings, Some(keyring), "openrouter")
+        && let Some(key) = crate::providers::resolve_credential(
+            settings,
+            Some(keyring),
+            "openrouter",
+            &crate::providers::KeySources::live(),
+        )
     {
         let (provider_label, base_url) = crate::providers::resolve(settings, "openrouter")
             .map(|info| (info.label, info.base_url))
@@ -159,8 +168,12 @@ pub(crate) fn targets(
         .unwrap_or("")
         .trim();
     if !local_model.is_empty() && !local_base.is_empty() {
-        let local_key =
-            crate::providers::configured_key_with_source(settings, Some(keyring), "local");
+        let local_key = crate::providers::resolve_credential(
+            settings,
+            Some(keyring),
+            "local",
+            &crate::providers::KeySources::live(),
+        );
         let key_source = local_key.as_ref().map(|key| key.source);
         built.push(Target {
             id: "local".into(),
@@ -205,17 +218,18 @@ pub(crate) fn targets(
         .collect()
 }
 
-/// Whether a failed response may be replayed on the next target (legacy `RETRYABLE`).
+/// Whether a failed response may be replayed on the next target (legacy `RETRYABLE`). Auth
+/// rejections never rotate: the chain reports the primary's rejection instead of hiding it.
 fn retryable(error: &ChatError) -> bool {
     if super::context_window_message(error).is_some() {
         return false;
     }
+    if super::auth_rejection_status(error).is_some() {
+        return false;
+    }
     match error {
         ChatError::Http { status, .. } => {
-            matches!(
-                *status,
-                400 | 401 | 402 | 403 | 404 | 408 | 409 | 413 | 422 | 429
-            ) || *status >= 500
+            matches!(*status, 400 | 402 | 403 | 404 | 408 | 409 | 413 | 422 | 429) || *status >= 500
         }
         // A connection that never answered or a stream cut before [DONE] is retried once by the
         // caller on the same model/session, not rotated to another target.

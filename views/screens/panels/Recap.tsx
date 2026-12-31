@@ -1,7 +1,7 @@
 import { Clipboard, Scroll, Text, View, host, signal } from "nsh";
 import { currentTask, eventsFor } from "../../chat";
 import { ActionButton, IconButton, InfoHint, round } from "../../ui/kit";
-import { fmtInt, fmtUsd } from "../../format";
+import { fmtTokens, fmtUsd } from "../../format";
 import { GLYPH_SIZE, Glyph } from "../../glyph";
 import { onPanelLeave } from "../../panels";
 import { selectedTaskId, t } from "../../store";
@@ -85,7 +85,7 @@ export function Recap() {
               <Text class="text-sm font-semibold text-foreground">{fmtUsd(task()?.costUsd ?? 0)}</Text>
             </Metric>
             <Metric label={t("task.tokens")} testId="recap-tokens">
-              <Text class="text-sm font-semibold text-foreground">{`${fmtInt(task()?.tokensIn ?? 0)} / ${fmtInt(task()?.tokensOut ?? 0)}`}</Text>
+              <Text class="text-sm font-semibold text-foreground">{`${fmtTokens(task()?.tokensIn ?? 0)} / ${fmtTokens(task()?.tokensOut ?? 0)}`}</Text>
             </Metric>
           </View>
           <View class={`min-h-40 border border-border/80 bg-card ${round("card")}`} accessibilityLabel="recap-card">

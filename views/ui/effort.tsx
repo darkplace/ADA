@@ -28,20 +28,23 @@ const lastLevelsByKey = new Map<string, string[]>();
  */
 export function stableEffortLevels(
   label: string,
+  provider: () => string | undefined,
+  model: () => string | undefined,
   raw: () => readonly string[],
   includeDefault: boolean,
 ): () => string[] {
-  const key = `${label}|${includeDefault ? "all" : "raw"}`;
+  const key = (): string => `${label}|${provider() ?? ""}|${model() ?? ""}|${includeDefault ? "all" : "raw"}`;
   const live = computed(() => effortLevels(raw(), includeDefault), { equals: sameLevels });
   return computed(
     () => {
       const next = live();
+      const pairKey = key();
       if (next.length > 0) {
-        lastLevelsByKey.set(key, next);
+        lastLevelsByKey.set(pairKey, next);
         return next;
       }
       if (!isSelectOpen(label)) return next;
-      return lastLevelsByKey.get(key) ?? next;
+      return lastLevelsByKey.get(pairKey) ?? next;
     },
     { equals: sameLevels },
   );
@@ -101,7 +104,7 @@ export function EffortSelect(props: EffortSelectProps) {
   // surrounding card never closes the list or forgets which picker is open.
   const openKey = props.label;
   const open = (): boolean => isSelectOpen(openKey);
-  const levels = stableEffortLevels(openKey, () => props.levels, props.includeDefault === true);
+  const levels = computed(() => effortLevels(props.levels, props.includeDefault === true), { equals: sameLevels });
   const items = computed(
     () => levels().map((value) => ({ value, title: effortLabel(value) })),
     { equals: sameItems },

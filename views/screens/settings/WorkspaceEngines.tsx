@@ -1,8 +1,8 @@
 import { signal, Text, View, type JSX } from "nsh";
 import { Button } from "nsh/base";
-import { modelEffortsFor, saveSettings, settings, settingBool, settingsSection, settingStr, snapshot, t } from "../../store";
+import { modelEffortsFor, pairForDisplay, pairModelValid, saveSettings, settings, settingBool, settingsSection, settingStr, snapshot, t } from "../../store";
 import type { ChainTarget } from "../../types";
-import { addTarget, chain, changeTarget, moveTarget, orderedProviders, providerModels, removeTarget, runtimeModels, runtimeDefault, specialistTab, type Role } from "../../workspace";
+import { addTarget, chain, changeTarget, moveTarget, orderedProviders, providerModels, removeTarget, runtimeModels, specialistTab, type Role } from "../../workspace";
 import { GLYPH_SIZE, Glyph } from "../../glyph";
 import { ChipGroup, CommitField, SearchField, SegmentedTabs, Switch, modelOptions } from "../../ui/inputs";
 import { IconButton, DISABLED, FOCUS, fullTip, round, Tip } from "../../ui/kit";
@@ -67,10 +67,14 @@ function TargetFields(props: { role: Role; index: number; target: ChainTarget })
   const inheritedOrchestrator = (): string => {
     const provider = settingStr("provider") || snapshot().selectedProvider;
     const model = settingStr("model") || snapshot().selectedModel;
-    if (provider === "" && model === "") return t("common.none");
-    if (provider === "") return model;
-    return `${provider} · ${model === "" ? t("common.none") : model}`;
+    const pair = pairForDisplay(provider, model);
+    if (pair.provider === "" && pair.model === "") return t("common.none");
+    if (pair.provider === "") return pair.model;
+    return `${pair.provider} · ${pair.model === "" ? t("common.none") : pair.model}`;
   };
+  /** The model the row shows: a foreign half for a closed provider is an honest empty model. */
+  const pairedModel = (): string =>
+    destination().startsWith("cli:") ? target().model : pairForDisplay(target().provider ?? "", target().model).model;
   const modelsBusy = (): boolean => {
     if (destination() === "default") return false;
     return destination().startsWith("cli:")
@@ -98,7 +102,7 @@ function TargetFields(props: { role: Role; index: number; target: ChainTarget })
   const efforts = (): string[] => {
     if (isDefaultDest()) return [];
     const key = target().runtime && target().engine !== "api" ? (target().runtime ?? "") : (target().provider ?? "");
-    const raw = modelEffortsFor(key, target().model);
+    const raw = modelEffortsFor(key, pairedModel());
     return raw.length === 0 ? [] : ["default", ...raw.filter((level) => level !== "default")];
   };
   const effortValue = (): string => resolveEffort(target().effort ?? "default", efforts());
@@ -109,18 +113,16 @@ function TargetFields(props: { role: Role; index: number; target: ChainTarget })
     }
     const [engine, dest] = value.split(":");
     if (!dest || (engine === "cli" && dest === "default")) return;
+    // Changing destination invalidates the model: no defaultModel or first entry is auto-picked.
     if (engine === "cli") {
-      const model = runtimeDefault(dest) || runtimeHealthMap()[dest]?.models[0] || "";
-      changeTarget(props.role,props.index,{...target(), runtime:dest,model, ...(specialist ? {engine:"cli"} : {provider:settingStr("provider")})});
+      changeTarget(props.role,props.index,{...target(), runtime:dest,model:"", ...(specialist ? {engine:"cli"} : {provider:settingStr("provider")})});
     } else {
-      const p = snapshot().providers.find(p=>p.id===dest);
-      const model = p?.models[0] || p?.defaultModel || providerModelsMap()[dest]?.[0] || "";
       if (specialist) {
         const runtime = [target().runtime, settingStr("specialistRuntime"), ...snapshot().choices.specialistRuntimes]
           .find((row) => row !== undefined && row !== "" && row !== "default") ?? "claude";
-        changeTarget(props.role, props.index, { ...target(), provider: dest, model, engine: "api", runtime });
+        changeTarget(props.role, props.index, { ...target(), provider: dest, model: "", engine: "api", runtime });
       } else {
-        changeTarget(props.role, props.index, { ...target(), provider: dest, model });
+        changeTarget(props.role, props.index, { ...target(), provider: dest, model: "" });
       }
     }
   };
@@ -153,12 +155,13 @@ function TargetFields(props: { role: Role; index: number; target: ChainTarget })
           <View class="min-w-0 flex-1">
             <ModelSearchSelect
               id={id("model")}
-              value={target().model}
-              options={modelOptions([models()], target().model).map((option) => ({ value: option.value, title: option.label }))}
+              value={pairedModel()}
+              options={modelOptions([models()], pairedModel() !== "" ? pairedModel() : undefined).map((option) => ({ value: option.value, title: option.label }))}
               placeholder={t("integrations.local.modelPlaceholder")}
               empty={emptyState()}
               onOpen={detectModels}
               onChange={(model) => {
+                if (!destination().startsWith("cli:") && model !== "" && !pairModelValid(target().provider ?? "", model)) return;
                 update({ model });
                 if (!destination().startsWith("cli:")) detectModels();
               }}
@@ -212,8 +215,12 @@ export function ChainEditor(props: {role:Role}) {
     <Row label={t("chain.rotate")} inline><Switch accessibilityLabel={`${props.role} rotate`} checked={settingBool(`${props.role}Rotate`)} onChange={checked=>saveSettings({[`${props.role}Rotate`]:checked})} /></Row>
     {chain(props.role).map((target,i)=>{
       const defaultSpecialist = props.role === "specialist" && (target.runtime === "default" || target.runtime === "");
-      const inherited = `${snapshot().selectedProvider || "—"} · ${snapshot().selectedModel === "" ? t("common.none") : snapshot().selectedModel}`;
-      const label = defaultSpecialist ? `${t("common.default")} / ${inherited}` : `${target.engine==="api" ? target.provider : target.runtime || target.provider} / ${target.model}`;
+      const inheritedPair = pairForDisplay(snapshot().selectedProvider, snapshot().selectedModel);
+      const inherited = `${inheritedPair.provider || "—"} · ${inheritedPair.model === "" ? t("common.none") : inheritedPair.model}`;
+      const targetModel = target.engine === "api" || (!target.runtime && target.provider)
+        ? pairForDisplay(target.provider ?? "", target.model).model
+        : target.model;
+      const label = defaultSpecialist ? `${t("common.default")} / ${inherited}` : `${target.engine==="api" ? target.provider : target.runtime || target.provider} / ${targetModel === "" ? t("common.none") : targetModel}`;
       const meta = defaultSpecialist ? "" : [target.engine || (target.runtime ? "cli" : "api"), target.account, target.effort].filter(Boolean).join(" · ");
       return <View class="min-w-0 border-t border-border/60" accessibilityLabel={`${props.role}-target-${i+1}`}>
       <View class="min-w-0 flex-row flex-wrap items-center justify-between gap-3 px-5 py-3.5">

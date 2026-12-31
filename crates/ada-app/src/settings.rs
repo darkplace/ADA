@@ -521,6 +521,26 @@ fn strip_obsolete(doc: &mut Map<String, Value>) {
     }
 }
 
+/// Drops legacy custom-provider facts that are no longer part of the contract: entries whose id
+/// matches a built-in provider (ignored as custom providers) and `customProviders[].efforts`
+/// (provider-wide effort lists are retired).
+fn normalize_custom_providers(doc: &mut Map<String, Value>) {
+    let Some(entries) = doc.get_mut("customProviders").and_then(Value::as_array_mut) else {
+        return;
+    };
+    entries.retain(|entry| {
+        let raw = entry.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        !raw.is_empty()
+            && raw != "custom:"
+            && !crate::providers::custom_id_matches_builtin(raw)
+    });
+    for entry in entries {
+        if let Some(object) = entry.as_object_mut() {
+            object.remove("efforts");
+        }
+    }
+}
+
 /// Fills what `stored` lacks from `base`, recursively through objects that have defaults of
 /// their own. Anything `stored` has that `base` does not (unknown fields) is left as it is.
 fn fill(stored: &mut Map<String, Value>, base: &Map<String, Value>) {
@@ -650,6 +670,9 @@ pub fn effective(doc: &Map<String, Value>, selection: &ProviderSelection) -> Val
     normalize_specialist_runtime(&mut out);
     out.insert("provider".into(), json!(selection.provider));
     out.insert("model".into(), json!(selection.model));
+    if selection.provider == "local" && !selection.model.trim().is_empty() {
+        out.insert("localModel".into(), json!(selection.model.trim()));
+    }
     Value::Object(out)
 }
 
@@ -961,6 +984,22 @@ fn validate_field_with_catalog(
                 "scultaMcpPath must be empty or an absolute path to sculta-mcp of at most 4096 characters",
             )),
         },
+        "customProviders" => {
+            if value.as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(crate::providers::custom_id_matches_builtin)
+                })
+            }) {
+                return Err(input_error(
+                    "customProviders",
+                    "a custom provider id must not match a built-in provider id",
+                ));
+            }
+            Ok(())
+        }
         "smallModel" | "customProviderName" => match value.as_str() {
             Some(text) if text.chars().count() <= 200 => Ok(()),
             _ => Err(input_error(
@@ -1047,11 +1086,27 @@ pub fn validate_with_catalog(
         {
             return Err(input_error("provider", "unknown provider"));
         }
-        Ok(())
     } else {
         mirror("provider", &selection.provider)?;
-        mirror("model", &selection.model)
+        mirror("model", &selection.model)?;
     }
+    if let Some(catalog) = catalog {
+        let provider = object
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(&selection.provider);
+        let model = object
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&selection.model);
+        if !provider.trim().is_empty()
+            && !model.trim().is_empty()
+            && let Some(refusal) = crate::providers::pair_refusal(provider, model, catalog)
+        {
+            return Err(input_error("model", refusal));
+        }
+    }
+    Ok(())
 }
 
 /// Objects merge key by key (so a nested field the post does not mention survives), everything
@@ -1086,6 +1141,20 @@ fn write(
     let mut input = input;
     migrate_font_patch(&mut input);
     deep_merge(&mut doc, &input);
+    // Local model selection is one fact: a `localModel` saved while the local provider is active
+    // updates the runtime selection; an empty value keeps the active selection mirrored.
+    if doc.get("provider").and_then(Value::as_str) == Some("local")
+        && let Some(local_model) = input.get("localModel").and_then(Value::as_str)
+    {
+        let local_model = local_model.trim();
+        if local_model.is_empty() {
+            if selection.provider == "local" {
+                doc["localModel"] = json!(selection.model);
+            }
+        } else {
+            doc["model"] = json!(local_model);
+        }
+    }
     crate::workspace::sync(&mut doc, &input);
     crate::workspace::validate_primary_with_catalog(&doc, &input, catalog)?;
     if let Some(object) = doc.as_object_mut() {
@@ -1096,6 +1165,7 @@ fn write(
         normalize_permission_mode(object);
         normalize_update_channel(object);
         normalize_specialist_runtime(object);
+        normalize_custom_providers(object);
     }
     let Value::Object(doc) = doc else {
         unreachable!("an object merged with an object stays an object");
@@ -1482,16 +1552,34 @@ pub fn mirrored_text(
     store: &Store,
     selection: &ProviderSelection,
 ) -> Result<Option<String>, CommandError> {
-    let Some(text) = store.settings().get(SETTINGS_KEY)? else {
-        return Ok(None);
-    };
-    let Ok(Value::Object(mut doc)) = serde_json::from_str::<Value>(&text) else {
-        return Ok(None);
+    let mut doc = match store.settings().get(SETTINGS_KEY)? {
+        Some(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(doc)) => doc,
+            _ => return Ok(None),
+        },
+        None => {
+            // Only the local provider needs a settings document before the first Settings save
+            // so the active local selection and `localModel` stay in sync.
+            if selection.provider != "local" {
+                return Ok(None);
+            }
+            match defaults() {
+                Value::Object(mut doc) => {
+                    strip_obsolete(&mut doc);
+                    doc
+                }
+                _ => return Ok(None),
+            }
+        }
     };
     strip_obsolete(&mut doc);
     sanitize_code_sandbox(&mut doc);
     doc.insert("provider".into(), json!(selection.provider));
     doc.insert("model".into(), json!(selection.model));
+    if selection.provider == "local" {
+        doc.insert("localModel".into(), json!(selection.model.trim()));
+    }
+    normalize_custom_providers(&mut doc);
     // Saving a real provider/model selection resolves the explicit omission mark.
     doc.insert("orchestratorSkipped".into(), json!(false));
     if let Some(head) = doc

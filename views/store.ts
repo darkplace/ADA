@@ -7,6 +7,8 @@ import type {
   Asset,
   ChainTarget,
   Choices,
+  CredentialSource,
+  CredentialState,
   IntegrationActionResult,
   IntegrationStatus,
   Lang,
@@ -181,6 +183,59 @@ function bootOpenTask(): void {
 bootOpenTask();
 
 export const t = (key: string, context?: string): string => localizedText(lang(), key, context);
+
+// ---- Provider/model pair rule ----------------------------------------------------------------
+//
+// One compatibility rule shared with the host: open-catalog providers accept any bounded typed id;
+// closed providers with a known real catalog only accept one of its models; an unknown catalog
+// tolerates a bounded id until a refresh makes it authoritative. No model is ever guessed.
+
+export const MODEL_MAX_CHARS = 200;
+
+/** Model ids detected by `ada.provider.models`, keyed by provider id. */
+export const providerModelsMap = signal<Record<string, string[]>>({});
+
+/** Whether a provider row accepts a typed model outside its detected list (unknown -> closed). */
+export function providerOpenCatalog(providerId: string): boolean {
+  const id = providerId.trim();
+  if (id === "") return false;
+  return snapshot().providers.find((provider) => provider.id === id)?.openCatalog === true;
+}
+
+function pairModelValidIn(snap: Snapshot, providerId: string, model: string): boolean {
+  const id = providerId.trim();
+  const chosen = model.trim();
+  if (id === "" || chosen === "" || chosen.length > MODEL_MAX_CHARS) return false;
+  const row = snap.providers.find((provider) => provider.id === id);
+  if (row?.openCatalog === true) return true;
+  const known = new Set<string>();
+  for (const entry of row?.models ?? []) {
+    const value = entry.trim();
+    if (value !== "") known.add(value);
+  }
+  for (const entry of providerModelsMap()[id] ?? []) {
+    const value = entry.trim();
+    if (value !== "") known.add(value);
+  }
+  return known.size === 0 ? true : known.has(chosen);
+}
+
+/** Whether `model` is bounded non-empty and belongs to `providerId` under the pair rule. */
+export function pairModelValid(providerId: string, model: string): boolean {
+  return pairModelValidIn(snapshot(), providerId, model);
+}
+
+/** The pair as shown: an incoherent model half becomes the honest empty model. */
+export function pairForDisplay(providerId: string, model: string): { provider: string; model: string } {
+  return { provider: providerId, model: pairModelValid(providerId, model) ? model : "" };
+}
+
+/** The provider a task inherits when it sets none: its project's provider, else the saved selection. */
+export function inheritedTaskProvider(projectId: string | null): string {
+  const project = projectId === null ? undefined : snapshot().projects.find((row) => row.id === projectId);
+  const fromProject = (project?.provider ?? "").trim();
+  return fromProject !== "" ? fromProject : snapshot().selectedProvider;
+}
 
 /** Case-insensitive search over title, section, kind, status and model, plus exact section/kind (the Viewer panel's filter). */
 export function filterAssets(
@@ -560,11 +615,17 @@ function applySnapshot(next: Snapshot): void {
   if (!next.assets.some((a) => a.id === selectedAssetId())) selectedAssetId.set(null);
   // Keep an explicit provider selection while the row still exists (availability may change while
   // an endpoint/key is being configured); clear only when the provider leaves the snapshot.
-  if (providerId() !== "" && !next.providers.some((provider) => provider.id === providerId())) {
+  const draftProvider = next.providers.find((provider) => provider.id === providerId());
+  if (providerId() !== "" && draftProvider === undefined) {
     providerId.set("");
     modelDraft.set("");
     keyDraft.set("");
     providerError.set(null);
+  } else if (
+    modelDraft() !== "" &&
+    (draftProvider === undefined || !pairModelValid(providerId(), modelDraft()) || !modelOffered(draftProvider, modelDraft()))
+  ) {
+    modelDraft.set("");
   }
   if (selectedTaskId() !== null && !next.tasks.some((task) => task.id === selectedTaskId())) {
     selectedTaskId.set(null);
@@ -1058,8 +1119,6 @@ export function modelEffortsEntry(
   const detectedMap = providerModelsEffortsMap()[provider];
   const detected = detectedMap?.[model];
   if (Array.isArray(detected) && detected.length > 0) return [...detected];
-  const providerRow = snapshot().providers.find((entry) => entry.id === provider);
-  if (providerRow?.effortSupported === false) return detectedMap !== undefined ? [] : null;
   const specific = snapshot().modelEfforts?.[provider]?.[model];
   if (Array.isArray(specific)) return [...specific];
   if (specific !== null && typeof specific === "object") {
@@ -1085,6 +1144,7 @@ export function modelEffortsFor(
 export const providerModelsFreeMap = signal<Record<string, Record<string, boolean>>>({});
 export const providerModelsCapsMap = signal<Record<string, Record<string, ModelCaps>>>({});
 export const providerModelsContextsMap = signal<Record<string, Record<string, number>>>({});
+export const providerModelsMaxOutputsMap = signal<Record<string, Record<string, number>>>({});
 
 /** Current context window for `(providerId, modelId)`, or `null` when unknown. */
 export function modelContextFor(
@@ -1100,6 +1160,25 @@ export function modelContextFor(
   if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : null;
   if (raw !== null && typeof raw === "object") {
     const value = raw.contextTokens ?? raw.tokens;
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+  }
+  return null;
+}
+
+/** Declared max output tokens for `(providerId, modelId)`: live refresh first, then the snapshot of the same pair. */
+export function modelMaxOutputFor(
+  providerId: string | undefined,
+  modelId: string | undefined,
+): number | null {
+  const provider = providerId ?? "";
+  const model = modelId ?? "";
+  if (provider === "" || model === "") return null;
+  const live = providerModelsMaxOutputsMap()[provider]?.[model];
+  if (typeof live === "number" && Number.isFinite(live) && live > 0) return live;
+  const raw = snapshot().modelMaxOutputs?.[provider]?.[model];
+  if (typeof raw === "number") return Number.isFinite(raw) && raw > 0 ? raw : null;
+  if (raw !== null && typeof raw === "object") {
+    const value = raw.maxOutputTokens ?? raw.tokens;
     return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
   }
   return null;
@@ -1250,8 +1329,6 @@ export interface TaskDraft {
   inWork: boolean;
   pinned: boolean;
   archived: boolean;
-  /** Run as goal: only the project page's composer sets it, and only a create posts it. */
-  goal: { objective: string; tokenBudget: number } | null;
 }
 
 export type Form =
@@ -1297,6 +1374,8 @@ export function blankProject(): ProjectDraft {
   const orchRotate = snap.settings?.orchestratorRotate;
   const storedSpecialistRuntime = storedText("specialistRuntime", first(c.specialistRuntimes));
   const specialistDefault = storedSpecialistRuntime === "default";
+  const provider = snap.selectedProvider !== "" ? snap.selectedProvider : first(c.providers);
+  const model = provider !== "" && provider === snap.selectedProvider ? pairForDisplay(provider, snap.selectedModel).model : "";
   return {
     name: "",
     appKind: "web",
@@ -1305,8 +1384,8 @@ export function blankProject(): ProjectDraft {
     targetPath: "",
     targetKind: first(c.targetKinds),
     folder: "",
-    provider: snap.selectedProvider !== "" ? snap.selectedProvider : first(c.providers),
-    model: snap.selectedModel,
+    provider,
+    model,
     orchestratorEffort: storedText("orchestratorEffort", "default"),
     orchestratorChain: [],
     orchestratorRotate: typeof orchRotate === "boolean" ? orchRotate : false,
@@ -1331,19 +1410,56 @@ export function blankTask(): TaskDraft {
     inWork: false,
     pinned: false,
     archived: false,
-    goal: null,
   };
 }
 
 export const projectDraft = signal<ProjectDraft>(blankProject());
 export const taskDraft = signal<TaskDraft>(blankTask());
 
+function taskFormProjectId(): string | null {
+  const open = form();
+  if (open === null || open.kind !== "task") return null;
+  if (open.mode === "create") return open.projectId;
+  return snapshot().tasks.find((row) => row.id === open.id)?.projectId ?? null;
+}
+
+/** The provider a project draft's model belongs to: its own, else the saved selection. */
+function projectDraftProvider(draft: ProjectDraft): string {
+  const own = draft.provider.trim();
+  return own !== "" ? own : snapshot().selectedProvider;
+}
+
 export function setProjectField<K extends keyof ProjectDraft>(key: K, value: ProjectDraft[K]): void {
-  projectDraft.set({ ...projectDraft(), [key]: value });
+  const current = projectDraft();
+  if (key === "provider") {
+    const next = value as string;
+    if (next !== current.provider) {
+      projectDraft.set({ ...current, provider: next, model: "" });
+      return;
+    }
+  }
+  if (key === "model") {
+    const next = value as string;
+    if (next.trim() !== "" && !pairModelValid(projectDraftProvider(current), next)) return;
+  }
+  projectDraft.set({ ...current, [key]: value });
 }
 
 export function setTaskField<K extends keyof TaskDraft>(key: K, value: TaskDraft[K]): void {
-  taskDraft.set({ ...taskDraft(), [key]: value });
+  const current = taskDraft();
+  if (key === "provider") {
+    const next = value as string;
+    if (next !== current.provider) {
+      taskDraft.set({ ...current, provider: next, model: "" });
+      return;
+    }
+  }
+  if (key === "model") {
+    const next = value as string;
+    const provider = current.provider.trim() !== "" ? current.provider.trim() : inheritedTaskProvider(taskFormProjectId());
+    if (next.trim() !== "" && !pairModelValid(provider, next)) return;
+  }
+  taskDraft.set({ ...current, [key]: value });
 }
 
 export function closeForm(): void {
@@ -1394,7 +1510,7 @@ export function openProjectEdit(id: string): void {
     targetKind: p.targetKind,
     folder: p.folder,
     provider: p.provider,
-    model: p.model,
+    model: pairForDisplay(p.provider, p.model).model,
     orchestratorEffort: p.orchestratorEffort ?? "default",
     orchestratorChain: p.orchestratorTargets ?? [],
     orchestratorRotate: p.orchestratorRotate ?? false,
@@ -1422,16 +1538,17 @@ export function openTaskEdit(id: string): void {
   if (task === undefined) return;
   notice.set(null);
   formError.set(null);
+  const ownProvider = task.ownProvider;
+  const modelOwner = ownProvider.trim() !== "" ? ownProvider : inheritedTaskProvider(task.projectId);
   taskDraft.set({
     title: task.title,
     request: task.request,
-    provider: task.ownProvider,
-    model: task.ownModel,
+    provider: ownProvider,
+    model: pairForDisplay(modelOwner, task.ownModel).model,
     permissionMode: task.permissionMode === "auto" ? "auto" : "safety",
     inWork: task.inWork,
     pinned: task.pinned,
     archived: task.archived,
-    goal: null,
   });
   form.set({ kind: "task", mode: "edit", id });
 }
@@ -1479,10 +1596,13 @@ export function submitForm(): void {
   } else {
     const d = taskDraft();
     const permissionMode = d.permissionMode === "auto" ? "auto" : "safety";
+    const ownProvider = d.provider.trim();
+    const effectiveProvider = ownProvider !== "" ? ownProvider : inheritedTaskProvider(taskFormProjectId());
+    const model = pairForDisplay(effectiveProvider, d.model).model;
     const shared = {
       title: d.title,
-      provider: d.provider.trim() === "" ? null : d.provider.trim(),
-      model: d.model,
+      provider: ownProvider === "" ? null : ownProvider,
+      model,
       permissionMode,
       ...(permissionMode === "auto" ? { confirmAuto: true } : {}),
       inWork: d.inWork,
@@ -1491,8 +1611,8 @@ export function submitForm(): void {
     };
     if (open.mode === "create") {
       name = "ada.task.create";
-      // Without the switch the create is the one it always was: no `goal` key at all.
-      body = { projectId: open.projectId, request: d.request, ...shared, ...(d.goal === null ? {} : { goal: d.goal }) };
+      // The shell derives the goal from the request; a create never posts one.
+      body = { projectId: open.projectId, request: d.request, ...shared };
     } else {
       name = "ada.task.save";
       body = { id: open.id, ...shared };
@@ -1601,13 +1721,81 @@ export interface ProviderError {
   field: string | null;
 }
 
+const CREDENTIAL_SOURCE_KEYS: Record<CredentialSource, string> = {
+  "settings-env": "credentials.source.settings-env",
+  keyring: "credentials.source.keyring",
+  env: "credentials.source.env",
+  "cli-auth": "credentials.source.cli-auth",
+  none: "credentials.source.none",
+};
+
+const CREDENTIAL_STATE_KEYS: Record<CredentialState, string> = {
+  missing: "credentials.state.missing",
+  present: "credentials.state.present",
+  rejected: "credentials.state.rejected",
+};
+
+/** Localized non-secret name of a credential source; empty when the snapshot carries none. */
+export function credentialSourceText(source: CredentialSource | null | undefined): string {
+  if (source === null || source === undefined) return "";
+  const key = CREDENTIAL_SOURCE_KEYS[source];
+  return key === undefined ? "" : t(key);
+}
+
+/** Localized credential state word; empty when the snapshot carries none. */
+export function credentialStateText(state: CredentialState | null | undefined): string {
+  if (state === null || state === undefined) return "";
+  const key = CREDENTIAL_STATE_KEYS[state];
+  return key === undefined ? "" : t(key);
+}
+
+/** Whether the shell recorded the provider's credential as rejected. */
+export function providerCredentialRejected(provider: Provider | null | undefined): boolean {
+  return provider !== null && provider !== undefined && provider.credentialState === "rejected";
+}
+
+/** Source and rejected state for a provider as a localized Tip sentence (empty without a credential). */
+export function credentialStatusTip(provider: Provider | null | undefined): string {
+  if (provider === null || provider === undefined) return "";
+  const source = credentialSourceText(provider.credentialSource);
+  if (providerCredentialRejected(provider)) {
+    const named = source !== "" ? source : t("credentials.source.none");
+    return `${t("credentials.rejected.tip").replace("{source}", named)} ${t("credentials.fix.hint")}`;
+  }
+  if (source !== "") return t("credentials.source.tip").replace("{source}", source);
+  return credentialStateText(provider.credentialState);
+}
+
+/** What blocks a turn while the credential is rejected, naming its non-secret source and the fix. */
+export function credentialSendMessage(provider: Provider | null | undefined): string {
+  if (!providerCredentialRejected(provider)) return "";
+  const source = credentialSourceText(provider?.credentialSource);
+  const named = source !== "" ? source : t("credentials.source.none");
+  return t("credentials.rejected.send").replace("{source}", named);
+}
+
+/** The rejected credential sentence plus the in-place fix available on the Providers screen. */
+export function credentialInPlaceMessage(provider: Provider | null | undefined): string {
+  if (!providerCredentialRejected(provider)) return "";
+  const source = credentialSourceText(provider?.credentialSource);
+  const named = source !== "" ? source : t("credentials.source.none");
+  return `${t("credentials.rejected.tip").replace("{source}", named)} ${t("credentials.rejected.fixHere")}`;
+}
+
 /** Only providers the snapshot marks usable (saved key, detected CLI or real local detection). */
 export const providerAvailable = (provider: Provider | null | undefined): boolean =>
-  provider !== null && provider !== undefined && provider.available === true;
+  provider !== null && provider !== undefined && !providerCredentialRejected(provider) && provider.available === true;
 
 /** Providers the snapshot marks usable; readiness and skip decisions use these rows. */
 export const availableProviderRows = (): Provider[] =>
-  snapshot().providers.filter((provider) => provider.available === true);
+  snapshot().providers.filter((provider) => providerAvailable(provider));
+
+/** A provider is ready from the snapshot's availability/routes; a rejected credential is never ready. */
+export function providerReady(provider: Provider | null | undefined): boolean {
+  if (provider === null || provider === undefined) return false;
+  if (providerCredentialRejected(provider)) return false;
+  return provider.available === true || providerAccessRoutes(provider).length > 0;
+}
 
 const OPENCODE_ID = "opencode";
 const COMMANDCODE_ID = "commandcode";
@@ -1679,6 +1867,8 @@ export function opencodeCliReady(provider?: Provider | null): boolean {
  */
 export function commandCodeCredential(provider: Provider | null | undefined): boolean {
   if (provider === null || provider === undefined) return false;
+  if (providerCredentialRejected(provider)) return false;
+  if (provider.credentialState === "present") return true;
   if (provider.hasKey === true) return true;
   return providerAccessRoutes(provider).includes("key");
 }
@@ -1700,6 +1890,14 @@ export function modelRouteFor(providerId: string | undefined, modelId: string | 
   return row.hasKey === true ? "key" : null;
 }
 
+/** Whether a rejected credential blocks this provider/model pair (a CLI route does not use the key). */
+export function credentialBlocksModel(provider: Provider | null | undefined, model: string): boolean {
+  if (provider === null || provider === undefined || !providerCredentialRejected(provider)) return false;
+  const chosen = model.trim();
+  if (chosen !== "" && modelRouteFor(provider.id, chosen) === "cli") return false;
+  return true;
+}
+
 /**
  * Whether a provider's model can be offered right now: OpenCode free models only with the CLI
  * route ready; OpenCode paid models only with a saved Console key; Command Code only with a real
@@ -1707,11 +1905,13 @@ export function modelRouteFor(providerId: string | undefined, modelId: string | 
  */
 export function modelOffered(provider: Provider, model: string): boolean {
   if (isOpenCodeProvider(provider.id)) {
-    if (provider.available !== true) return false;
     const route = modelRouteFor(provider.id, model);
+    // The CLI free route is unchanged by a rejected Console key; the key route never offers.
     if (modelFree(provider.id, model)) return route === "cli" && opencodeCliReady(provider);
-    return route === "key" && provider.hasKey === true;
+    if (providerCredentialRejected(provider)) return false;
+    return provider.available === true && route === "key" && provider.hasKey === true;
   }
+  if (providerCredentialRejected(provider)) return false;
   if (isCommandCodeProvider(provider.id)) {
     return provider.available === true && commandCodeCredential(provider);
   }
@@ -1728,8 +1928,7 @@ const initialModel = (): string => {
   const snap = params.snapshot ?? EMPTY;
   const id = initialProvider();
   if (id === "" || snap.selectedProvider !== id || snap.selectedModel === "") return "";
-  const provider = snap.providers.find((p) => p.id === id);
-  return provider !== undefined && provider.models.includes(snap.selectedModel) ? snap.selectedModel : "";
+  return pairModelValidIn(snap, id, snap.selectedModel) ? snap.selectedModel : "";
 };
 
 export const providerId = signal<string>(initialProvider());
@@ -2083,6 +2282,16 @@ export function openModelsSettings(): void {
   go("settings");
 }
 
+/** Whether the Chat settings Advanced block is expanded (the background-inference switch lives there). */
+export const chatAdvancedOpen = signal<boolean>(false);
+
+/** Opens Settings on the Chat section with its Advanced block expanded to the background-inference switch. */
+export function openChatExperience(): void {
+  chatAdvancedOpen.set(true);
+  settingsSection.set("chat");
+  go("settings");
+}
+
 export const settingsStatus = signal<"idle" | "saving" | "saved">("idle");
 export const settingsError = signal<{ message: string; field: string | null } | null>(null);
 
@@ -2105,6 +2314,19 @@ export const settingStr = (key: string): string => {
   const value = settings()[key];
   return typeof value === "string" ? value : "";
 };
+
+/**
+ * The active model of the local provider: the saved default when local is selected, else the
+ * `localModel` setting as fallback. Both paths are one selection.
+ */
+export function localModelSelection(): string {
+  const snap = snapshot();
+  if (snap.selectedProvider === "local" && snap.selectedModel.trim() !== "") return snap.selectedModel.trim();
+  const provider = settingStr("provider").trim();
+  const model = settingStr("model").trim();
+  if (provider === "local" && model !== "") return model;
+  return settingStr("localModel").trim();
+}
 
 // ---- The composer's model palette: favorites, recents and hidden models -----------------------
 //

@@ -59,7 +59,7 @@ import {
   wizardStep,
 } from "../newproject";
 import { builderBackendState } from "../builder-backend";
-import { closeForm, createMode, projectDraft, saving, setProjectField, snapshot, t } from "../store";
+import { closeForm, createMode, pairForDisplay, projectDraft, saving, setProjectField, snapshot, t } from "../store";
 import { APP_KINDS, kindLabel } from "../pipeline";
 import type { AppProjectKind, ChainTarget } from "../types";
 
@@ -70,9 +70,10 @@ const choices = () => snapshot().choices;
 const providerLabel = (id: string): string => snapshot().providers.find((p) => p.id === id)?.label ?? id;
 const orNoModel = (model: string): string => (model.trim() === "" ? t("common.none") : model);
 const isDefaultSpecialist = (runtime: string): boolean => runtime === "" || runtime === "default";
+const pairedDraftModel = (): string => pairForDisplay(d().provider, d().model).model;
 const specialistSummary = (): string =>
   isDefaultSpecialist(d().specialistRuntime)
-    ? `${t("common.default")} · ${providerLabel(d().provider)} · ${orNoModel(d().model)}`
+    ? `${t("common.default")} · ${providerLabel(d().provider)} · ${orNoModel(pairedDraftModel())}`
     : `${d().specialistRuntime} · ${orNoModel(d().specialistModel)}`;
 
 const SOURCE_META: Record<Source, { icon: IconName; title: string; hint: string }> = {
@@ -670,7 +671,9 @@ function AdvancedSection() {
       ...d(),
       orchestratorChain: next,
       ...(first?.provider ? { provider: first.provider } : {}),
-      ...(first?.model !== undefined ? { model: first.model } : {}),
+      ...(first?.model !== undefined
+        ? { model: pairForDisplay(first?.provider ? first.provider : d().provider, first.model).model }
+        : {}),
       ...(first?.effort ? { orchestratorEffort: first.effort } : {}),
     });
   };
@@ -790,7 +793,7 @@ function StepReview() {
                   <View
                     focusable
                     accessibilityLabel="np-runtime-hover-trigger"
-                    tooltip={<HintBox text={`${providerLabel(d().provider)} · ${orNoModel(d().model)}`} wide />}
+                    tooltip={<HintBox text={`${providerLabel(d().provider)} · ${orNoModel(pairedDraftModel())}`} wide />}
                     class={`min-w-52 flex-1 gap-1 border border-border/60 bg-background/40 p-3.5 hover:border-primary/40 hover:bg-accent/40 ${round("card")} ${FOCUS}`}
                   >
                     <View class="flex-row items-center justify-between gap-2">
@@ -798,7 +801,7 @@ function StepReview() {
                       <Glyph name="Cpu" size={GLYPH_SIZE.badge} tone="neutral" />
                     </View>
                     <Text class="line-clamp-1 text-sm font-semibold text-foreground">
-                      {`${providerLabel(d().provider)} · ${orNoModel(d().model)}`}
+                      {`${providerLabel(d().provider)} · ${orNoModel(pairedDraftModel())}`}
                     </Text>
                     <Text class="line-clamp-1 text-xs text-muted-foreground">
                       {`${t("np.summary.specialist")}: ${specialistSummary()}`}
@@ -815,7 +818,7 @@ function StepReview() {
                         tone={d().orchestratorRotate ? "info" : "neutral"}
                       />
                     </View>
-                    <Text class="font-mono text-xs text-foreground">{`${providerLabel(d().provider)} · ${orNoModel(d().model)}`}</Text>
+                    <Text class="font-mono text-xs text-foreground">{`${providerLabel(d().provider)} · ${orNoModel(pairedDraftModel())}`}</Text>
                     <Text class="text-xs text-muted-foreground">{`${t("settings.effort")}: ${d().orchestratorEffort ?? "default"}`}</Text>
                   </View>
                   <View class="gap-0.5 border-t border-border/60 pt-2">

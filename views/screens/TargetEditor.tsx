@@ -3,21 +3,21 @@ import { Button, Select } from "nsh/base";
 import { GLYPH_SIZE, Glyph } from "../glyph";
 import { openPanel } from "../panels";
 import { pluginList } from "../plugins";
-import { modelEffortsFor, orderedProviderRows, settingStr, snapshot, t } from "../store";
-import type { ChainTarget, PluginSummary } from "../types";
+import { modelEffortsFor, modelOffered, orderedProviderRows, pairForDisplay, providerCredentialRejected, providerOpenCatalog, settingStr, snapshot, t } from "../store";
+import type { ChainTarget, PluginSummary, Provider } from "../types";
 import { CommitField, SearchableSelect, SelectTrigger, modelOptions, selectItem, selectPopup } from "../ui/inputs";
-import { resolveEffort } from "../ui/effort";
+import { resolveEffort, stableEffortLevels } from "../ui/effort";
 import { ActionButton, DISABLED, FOCUS, IconButton, InfoHint, round } from "../ui/kit";
+import { CredentialBadges } from "../ui/credential";
 import { Badge, CollapsibleSection, EmptyNote, ErrorBanner, insetCard } from "../ui/surfaces";
 import { fetchProviderModels, providerModelsBusy, providerModelsError, providerModelsMap, refreshRuntimeHealth, runtimeHealthBusy, runtimeHealthError, runtimeHealthMap } from "../wave4";
 
 export type TargetRole = "orchestrator" | "specialist";
 
 function providerModels(providerId: string): string[] {
-  return [
-    ...(snapshot().providers.find((p) => p.id === providerId)?.models ?? []),
-    ...(providerModelsMap()[providerId] ?? []),
-  ];
+  const row = snapshot().providers.find((p) => p.id === providerId);
+  const all = [...(row?.models ?? []), ...(providerModelsMap()[providerId] ?? [])];
+  return row === undefined ? all : all.filter((model) => modelOffered(row, model));
 }
 
 function runtimeModels(runtimeId: string): string[] {
@@ -27,23 +27,13 @@ function runtimeModels(runtimeId: string): string[] {
   ];
 }
 
-function runtimeDefault(runtimeId: string): string {
-  const rt = snapshot().workspaceChoices?.runtimes.find((r) => r.id === runtimeId);
-  return rt?.defaultModel || rt?.models[0] || runtimeHealthMap()[runtimeId]?.models[0] || "";
-}
-
 function inheritedOrchestrator(): string {
   const provider = settingStr("provider") || snapshot().selectedProvider;
   const model = settingStr("model") || snapshot().selectedModel;
-  if (provider === "" && model === "") return t("common.none");
-  if (provider === "") return model;
-  return `${provider} · ${model === "" ? t("common.none") : model}`;
-}
-
-function effortsFor(role: TargetRole, target: ChainTarget): string[] {
-  const key = role === "specialist" && target.engine !== "api" ? (target.runtime ?? "") : (target.provider ?? "");
-  const levels = modelEffortsFor(key, target.model);
-  return levels.length === 0 ? [] : ["default", ...levels.filter((e) => e !== "default")];
+  const pair = pairForDisplay(provider, model);
+  if (pair.provider === "" && pair.model === "") return t("common.none");
+  if (pair.provider === "") return pair.model;
+  return `${pair.provider} · ${pair.model === "" ? t("common.none") : pair.model}`;
 }
 
 function DestinationRow(props: {
@@ -76,11 +66,19 @@ function DestinationRow(props: {
   };
 
   const destinations = () => {
-    const apis = orderedProviderRows().map((p) => ({ value: `api:${p.id}`, title: p.label }));
+    const current = c().provider ?? "";
+    const apis = orderedProviderRows()
+      .filter((p) => p.id === current || !providerCredentialRejected(p))
+      .map((p) => ({ value: `api:${p.id}`, title: p.label }));
     if (!apis.some((item) => item.value === "api:local")) apis.unshift({ value: "api:local", title: t("integrations.local.engine") });
     const clis = runtimeIds().map((r) => ({ value: `cli:${r.id}`, title: r.label }));
     const defaults = isSpecialist ? [{ value: "default", title: t("common.default") }] : [];
     return [...defaults, ...apis, ...clis];
+  };
+  const providerRow = (): Provider | null => {
+    if (!currentDest().startsWith("api:")) return null;
+    const id = c().provider ?? "";
+    return snapshot().providers.find((p) => p.id === id) ?? null;
   };
 
   const currentDest = () => {
@@ -104,6 +102,17 @@ function DestinationRow(props: {
     { equals: (a, b) => a.length === b.length && a.every((m, i) => m === b[i]) },
   );
   const catalogEmpty = (): boolean => currentDest().startsWith("cli:") && models().length === 0;
+  const providerRejected = (): boolean => {
+    const row = providerRow();
+    return providerCredentialRejected(row) && models().length === 0;
+  };
+  const openProvider = (): boolean =>
+    currentDest().startsWith("api:") &&
+    providerOpenCatalog(c().provider ?? "") &&
+    !providerRejected();
+  /** The model the row shows: a foreign model half is an honest empty model, never metadata. */
+  const pairedModel = (): string =>
+    currentDest().startsWith("cli:") ? c().model : pairForDisplay(c().provider ?? "", c().model).model;
   const cliDetail = (): string => (currentDest().startsWith("cli:") ? (runtimeHealthMap()[c().runtime ?? ""]?.detail ?? "") : "").trim();
 
   const modelsBusy = (): boolean => {
@@ -139,16 +148,15 @@ function DestinationRow(props: {
     if (!id) return;
     if (kind === "cli") {
       if (id === "default") return;
+      // Changing destination invalidates the model: nothing default or first is auto-picked.
       props.onChange({
         runtime: id,
-        model: runtimeDefault(id),
+        model: "",
         ...(isSpecialist
           ? { engine: "cli", ...(c().runtime === id && c().source ? { source: c().source } : {}) }
           : { provider: c().provider || snapshot().selectedProvider }),
       });
     } else if (kind === "api") {
-      const p = snapshot().providers.find((row) => row.id === id);
-      const model = p?.defaultModel || p?.models[0] || providerModelsMap()[id]?.[0] || "";
       const known = runtimeIds().map((row) => row.id);
       const existing = c().runtime ?? "";
       const stored = settingStr("specialistRuntime");
@@ -161,7 +169,7 @@ function DestinationRow(props: {
             : known.find((row) => row !== "" && row !== "default") ?? "claude";
       props.onChange({
         provider: id,
-        model,
+        model: "",
         ...(isSpecialist ? { runtime, engine: "api", ...(id === "codex" && c().source ? { source: c().source } : {}) } : {}),
       });
     }
@@ -183,7 +191,17 @@ function DestinationRow(props: {
     );
   };
 
-  const efforts = () => (isDefaultDest() ? [] : effortsFor(props.role, c()));
+  const effortProvider = (): string =>
+    props.role === "specialist" && c().engine !== "api" ? (c().runtime ?? "") : (c().provider ?? "");
+  const effortModel = (): string => pairedModel();
+  const stableEfforts = stableEffortLevels(
+    `target-${props.role}-${props.index}-effort`,
+    effortProvider,
+    effortModel,
+    () => (isDefaultDest() ? [] : modelEffortsFor(effortProvider(), effortModel())),
+    true,
+  );
+  const efforts = () => (isDefaultDest() ? [] : stableEfforts());
   const effortValue = (): string => resolveEffort(c().effort ?? props.defaultEffort ?? "default", efforts());
 
   return (
@@ -205,6 +223,9 @@ function DestinationRow(props: {
             trigger={<SelectTrigger compact value={currentDestTitle()} />}
           />
         </View>
+        {providerRow() === null || (providerRow()!.credentialSource === undefined && providerRow()!.credentialState === undefined) ? null : (
+          <CredentialBadges provider={() => providerRow()!} labelPrefix={`target ${props.role} ${props.index}`} />
+        )}
         <View class="min-w-40 max-w-full flex-1 flex-row flex-wrap items-center gap-1.5">
           {isDefaultDest() ? (
             <View class="min-w-0 flex-1">
@@ -220,12 +241,13 @@ function DestinationRow(props: {
                   compact
                   openKey={`target-${props.role}-${props.index}-model`}
                   label={t("settings.model")}
-                  value={c().model}
-                  options={modelOptions([models()], c().model)}
+                  value={pairedModel()}
+                  options={modelOptions([models()], pairedModel() !== "" ? pairedModel() : undefined)}
                   placeholder={t("chain.modelId")}
                   empty={emptyState()}
                   onOpen={detectModels}
                   onChange={(value) => {
+                    if (providerRejected()) return;
                     props.onChange({ ...c(), model: value });
                     if (!currentDest().startsWith("cli:")) detectModels();
                   }}
@@ -240,14 +262,18 @@ function DestinationRow(props: {
                 boxClass="size-8"
               />
             </View>
-            {catalogEmpty() ? (
+            {catalogEmpty() || openProvider() ? (
               <CommitField
                 label={t("chain.modelId")}
-                value={c().model}
+                value={pairedModel()}
                 placeholder={t("integrations.local.modelPlaceholder")}
                 width="w-full"
-                onDraft={(text) => props.onChange({ ...c(), model: text })}
-                onCommit={(text) => props.onChange({ ...c(), model: text.trim() })}
+                onDraft={(text) => {
+                  if (!providerRejected()) props.onChange({ ...c(), model: text });
+                }}
+                onCommit={(text) => {
+                  if (!providerRejected()) props.onChange({ ...c(), model: text.trim() });
+                }}
               />
             ) : null}
             {catalogEmpty() && !modelsBusy() ? emptyNote() : null}
@@ -267,7 +293,6 @@ function DestinationRow(props: {
                 accessibilityLabel={t("settings.effort")}
                 value={effortValue()}
                 items={efforts().map((e) => ({ value: e, title: e }))}
-                onOpen={detectModels}
                 onChange={(event) => {
                   if (event.value !== null) props.onChange({ ...c(), effort: event.value });
                 }}
@@ -327,10 +352,10 @@ export function TargetEditor(props: {
     if (props.role === "specialist") {
       const cliIds = snapshot().workspaceChoices?.runtimes.map((row) => row.id) ?? snapshot().choices.specialistRuntimes;
       const rt = [props.defaultCli, ...cliIds].find((id) => id !== "" && id !== "default") ?? cliIds[0] ?? "claude";
-      props.onChange([...shown(), { runtime: rt, model: runtimeDefault(rt), engine: "cli" }]);
+      props.onChange([...shown(), { runtime: rt, model: "", engine: "cli" }]);
     } else {
       const p = snapshot().providers[0];
-      props.onChange([...shown(), { provider: p?.id ?? snapshot().selectedProvider, model: p?.defaultModel ?? snapshot().selectedModel }]);
+      props.onChange([...shown(), { provider: p?.id ?? snapshot().selectedProvider, model: "" }]);
     }
   };
   const chooseMode = (next: "fixed" | "rotate") => {

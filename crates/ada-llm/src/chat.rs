@@ -551,6 +551,9 @@ fn parse_data(
     if let Some(text) = [
         "/choices/0/delta/reasoning_content",
         "/choices/0/delta/reasoning",
+        "/choices/0/delta/thinking",
+        "/delta/thinking",
+        "/content_block/delta/thinking",
     ]
     .into_iter()
     .filter_map(|path| value.pointer(path).and_then(Value::as_str))
@@ -574,12 +577,15 @@ fn parse_data(
         if !usage.is_object() {
             return Err(ChatError::Malformed("invalid usage"));
         }
-        let tokens = |name| {
-            usage.get(name).map_or(Ok(0), |v| {
-                v.as_u64()
+        let token = |value: Option<&Value>| -> Result<Option<u64>, ChatError> {
+            match value {
+                None | Some(Value::Null) => Ok(None),
+                Some(value) => value
+                    .as_u64()
                     .filter(|n| *n <= i64::MAX as u64)
-                    .ok_or(ChatError::Malformed("invalid token count"))
-            })
+                    .map(Some)
+                    .ok_or(ChatError::Malformed("invalid token count")),
+            }
         };
         let cost_usd = usage
             .get("cost_usd")
@@ -601,16 +607,50 @@ fn parse_data(
                     .ok_or(ChatError::Malformed("invalid cache token count")),
             }
         };
-        let cached_tokens = usage
-            .pointer("/prompt_tokens_details/cached_tokens");
-        let cache_hit_tokens = cache_token(usage.get("prompt_cache_hit_tokens"))?
-            .or(cache_token(cached_tokens)?)
+        let prompt_tokens = token(usage.get("prompt_tokens"))?;
+        let input_field = token(usage.get("input_tokens"))?;
+        let output_tokens = token(usage.get("completion_tokens"))?
+            .or(token(usage.get("output_tokens"))?)
             .unwrap_or(0);
-        let cache_miss_tokens =
-            cache_token(usage.get("prompt_cache_miss_tokens"))?.unwrap_or(0);
+        let cached_tokens = usage.pointer("/prompt_tokens_details/cached_tokens");
+        let explicit_cache_hit = cache_token(usage.get("prompt_cache_hit_tokens"))?
+            .or(cache_token(cached_tokens)?);
+        let cache_miss_tokens = cache_token(usage.get("prompt_cache_miss_tokens"))?;
+        let cache_read = cache_token(usage.get("cache_read_input_tokens"))?;
+        let cache_creation = cache_token(usage.get("cache_creation_input_tokens"))?;
+        // Provider cache accounting contract: `prompt_tokens` is the call's input tokens and
+        // already includes the cached subset (`prompt_cache_hit_tokens` for DeepSeek;
+        // `prompt_tokens_details.cached_tokens` for OpenAI-compatible responses). Cache hits are
+        // reported separately and never added to `input_tokens`; absent cache fields yield 0.
+        // Anthropic-style usage reports only the uncached `input_tokens` plus separate cache
+        // read/write fields, so the prompt sent is their sum with each cache token counted once.
+        let (input_tokens, cache_hit_tokens, cache_miss_tokens) =
+            if let Some(prompt_tokens) = prompt_tokens {
+                (
+                    prompt_tokens,
+                    explicit_cache_hit.or(cache_read).unwrap_or(0),
+                    cache_miss_tokens.unwrap_or(0),
+                )
+            } else if let Some(uncached_input) = input_field {
+                let cache_hit = explicit_cache_hit.or(cache_read).unwrap_or(0);
+                let cache_write = cache_creation.unwrap_or(0);
+                (
+                    uncached_input
+                        .saturating_add(cache_hit)
+                        .saturating_add(cache_write),
+                    cache_hit,
+                    uncached_input.saturating_add(cache_write),
+                )
+            } else {
+                (
+                    0,
+                    explicit_cache_hit.or(cache_read).unwrap_or(0),
+                    cache_miss_tokens.unwrap_or(0),
+                )
+            };
         emit(ChatEvent::Usage {
-            input_tokens: tokens("prompt_tokens")?,
-            output_tokens: tokens("completion_tokens")?,
+            input_tokens,
+            output_tokens,
             cache_hit_tokens,
             cache_miss_tokens,
             cost_usd,

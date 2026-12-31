@@ -121,9 +121,19 @@ fn test_endpoint(data: &Value, ctx: &Ctx) -> Value {
     });
     let url = format!("{endpoint}/chat/completions");
     let mut headers: Vec<(&str, String)> = Vec::new();
-    if let Some(key) = crate::providers::configured_key(&ctx.settings, keyring, "local") {
-        headers.push(("Authorization", format!("Bearer {key}")));
+    let credential = crate::providers::resolve_credential(
+        &ctx.settings,
+        keyring,
+        "local",
+        &crate::providers::KeySources::live(),
+    );
+    if let Some(credential) = &credential {
+        headers.push(("Authorization", format!("Bearer {}", credential.value)));
     }
+    let credential_source = credential
+        .as_ref()
+        .map(|credential| credential.source)
+        .unwrap_or(crate::providers::CredentialSource::None);
     match http("POST", &url, &headers, Some(&body), Duration::from_secs(60), 1024 * 1024) {
         Ok((status, text)) if (200..300).contains(&status) => {
             let reply_text = serde_json::from_str::<Value>(&text)
@@ -143,7 +153,11 @@ fn test_endpoint(data: &Value, ctx: &Ctx) -> Value {
             "url": endpoint,
             "model": chosen,
             "latencyMs": started.elapsed().as_millis() as u64,
-            "error": crate::models::auth_error_message("local", status),
+            "error": crate::providers::auth_rejection_message(
+                "local",
+                credential_source,
+                Some(status),
+            ),
         }),
         Ok((status, text)) => json!({
             "ok": false,

@@ -1,8 +1,8 @@
 import { Scroll, Text, View, signal } from "nsh";
 import { Button, Collapsible, Input } from "nsh/base";
 import { goalLabel } from "./labels";
-import { Chip, SwitchField } from "../ui/inputs";
-import { ActionButton, FOCUS, HintBox, IconButton, InfoHint, round, Tip } from "../ui/kit";
+import { Chip } from "../ui/inputs";
+import { ActionButton, FOCUS, HintBox, IconButton, round, Tip } from "../ui/kit";
 import { Badge, ErrorBanner } from "../ui/surfaces";
 import { GLYPH_SIZE, Glyph } from "../glyph";
 import {
@@ -10,8 +10,6 @@ import {
   deleteTemplate,
   exportTemplates,
   favoriteIds,
-  goalBudgetOf,
-  goalModeOf,
   ideasOf,
   importTemplates,
   isStarter,
@@ -21,8 +19,6 @@ import {
   pickerScope,
   saveTemplate,
   savedTemplates,
-  setGoalBudget,
-  setGoalMode,
   shownTemplates,
   templateIoBusy,
   templateIoError,
@@ -33,8 +29,8 @@ import {
 import { t } from "../store";
 import type { Project } from "../types";
 
-// The two things the legacy puts between the request box and Start: the ideas (the prompt library and
-// the suggestions of the goal) and the goal mode. Both only fill or flag the draft of the composer.
+// The two things the legacy puts between the request box and Start: the ideas and the prompt
+// library. Both only fill the draft of the composer.
 
 function TemplateRow(props: { project: Project; template: TaskTemplate; onUse: (text: string) => void; onStart: (text: string) => void }) {
   const tpl = () => props.template;
@@ -198,29 +194,3 @@ export function ProjectIdeas(props: { project: Project; request: string; onUse: 
   );
 }
 
-/** Run as goal: the switch and, once on, the token budget the goal may spend (0 is no budget). */
-export function GoalMode(props: { project: Project }) {
-  const id = () => props.project.id;
-  return (
-    <View class="gap-2" accessibilityLabel="project-goal-mode">
-      <View class="flex-row flex-wrap items-center gap-3">
-        <View class="shrink-0">
-          <SwitchField field="goalMode" label={t("project.runAsGoal")} checked={goalModeOf(id())} onChange={(on) => setGoalMode(id(), on)} />
-        </View>
-        {goalModeOf(id()) ? (
-          <View class="flex-row items-center gap-2">
-            <Text class="text-xs text-muted-foreground">{t("project.goalBudget", "goal")}</Text>
-            <Input
-              accessibilityLabel="goal-budget"
-              value={goalBudgetOf(id())}
-              placeholder="0"
-              onChange={(e) => setGoalBudget(id(), e.value)}
-              class={`h-8 w-28 border border-border/80 bg-input px-2 text-sm text-foreground hover:border-ring/70 ${FOCUS} ${round("control")}`}
-            />
-            <InfoHint label={t("project.goalBudget", "goal")} text={t("project.goalBudgetHint")} />
-          </View>
-        ) : null}
-      </View>
-    </View>
-  );
-}

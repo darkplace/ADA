@@ -1,7 +1,8 @@
-// The prompt library of the legacy project page: its 47 starter templates and the ideas of each goal,
+// The prompt library of the legacy project page: its 48 starter templates and the ideas of each goal,
 // with the texts in en, es and ar (`template.*` and `idea.*`). The 35 legacy starters keep their id,
-// goal and target kind; 12 more cover create, compare, extract and security. Merged into `STRINGS`
-// by `i18n.ts`.
+// goal and target kind; 12 more cover create, compare, extract and security, and one more
+// (`create:game-3d-assets`) is shown only when the host detects local 3D asset tooling. Merged into
+// `STRINGS` by `i18n.ts`.
 import type { Lang } from "./types";
 
 /** The starter templates: the id without `builtin:`, its goal and its target kind (`any` fits every one). */
@@ -43,6 +44,7 @@ export const BUILTIN_TEMPLATES: readonly { id: string; goal: string; targetKind:
   { id: "folder:map", goal: "understand", targetKind: "folder" },
   { id: "create:web-app", goal: "create", targetKind: "any" },
   { id: "create:game-2d", goal: "create", targetKind: "any" },
+  { id: "create:game-3d-assets", goal: "create", targetKind: "any" },
   { id: "create:desktop-tool", goal: "create", targetKind: "any" },
   { id: "compare:versions", goal: "compare", targetKind: "any" },
   { id: "compare:outputs", goal: "compare", targetKind: "any" },
@@ -67,7 +69,7 @@ export const IDEA_COUNTS: Readonly<Record<string, number>> = {
   unlock: 8,
   compare: 8,
   extract: 8,
-  create: 8,
+  create: 9,
   security: 8,
 };
 
@@ -174,6 +176,7 @@ const rows: [string, string, string, string][] = [
   ["idea.create.5", "Create a data migration script that converts CSV to SQLite with a schema, a dry-run mode and row-count reconciliation tests.", "Crea un script de migración de datos que convierta CSV a SQLite con un esquema, un modo de simulación y pruebas de conciliación de recuento de filas.", "أنشئ سكربت هجرة بيانات يحوّل CSV إلى SQLite بمخطط ووضع تجريبي واختبارات مطابقة لعدد الصفوف."],
   ["idea.create.6", "Create a small API client and CLI, with the request/response contract, error handling and one runnable example as acceptance evidence.", "Crea un cliente de API pequeño y una CLI, con el contrato petición/respuesta, el manejo de errores y un ejemplo ejecutable como evidencia de aceptación.", "أنشئ عميل API صغيرًا وواجهة سطر أوامر، مع عقد الطلب/الاستجابة ومعالجة الأخطاء ومثال قابل للتشغيل كدليل قبول."],
   ["idea.create.7", "Build a simple app whose first screen is usable end to end (create, list and persist one item), with the acceptance checks written before the code.", "Construye una app simple cuya primera pantalla sea usable de extremo a extremo (crear, listar y persistir un elemento), con los criterios de aceptación escritos antes del código.", "ابنِ تطبيقًا بسيطًا تكون شاشته الأولى قابلة للاستخدام من طرف إلى طرف (إنشاء وعرض وحفظ عنصر واحد)، مع كتابة فحوص القبول قبل الشيفرة."],
+  ["idea.create.8", "Create local 3D game assets with Sculta and Blender (GLB models, PNG textures and SVG icons) saved in the project's media folder with provenance sidecars, and list the assets, generation steps and acceptance checks as evidence.", "Crea recursos 3D locales para el juego con Sculta y Blender (modelos GLB, texturas PNG e iconos SVG) guardados en la carpeta de medios del proyecto con sidecars de procedencia, y enumera los recursos, los pasos de generación y los criterios de aceptación como evidencia.", "أنشئ أصولًا ثلاثية الأبعاد محلية للعبة باستخدام Sculta وBlender (نماذج GLB وخامات PNG وأيقونات SVG) محفوظة في مجلد الوسائط الخاص بالمشروع مع ملفات وصف المصدر، واسرد الأصول وخطوات التوليد وفحوص القبول كدليل."],
   ["idea.security.0", "Map the attack surface and rank entry points by risk, with the file and trust boundary that proves each one.", "Mapea la superficie de ataque y ordena los puntos de entrada por riesgo, con el archivo y el límite de confianza que demuestra cada uno.", "ارسم سطح الهجوم ورتّب نقاط الدخول حسب الخطر، مع الملف وحد الثقة الذي يثبت كلًا منها."],
   ["idea.security.1", "Review every parser and list the inputs that are not validated, each with a sample input and observed result.", "Revisa cada parser y enumera las entradas que no se validan, cada una con una entrada de ejemplo y el resultado observado.", "راجع كل محلل واسرد المدخلات غير المتحقق منها، مع مدخل عيّنة والنتيجة الملاحظة لكل منها."],
   ["idea.security.2", "Check IPC, file and network boundaries for missing authorization, and note each call path with its evidence.", "Comprueba los límites de IPC, archivos y red en busca de autorización ausente, y anota cada ruta de llamada con su evidencia.", "افحص حدود IPC والملفات والشبكة بحثًا عن تفويض مفقود، وسجّل كل مسار نداء مع دليله."],
@@ -256,6 +259,8 @@ const rows: [string, string, string, string][] = [
   ["template.create.web-app.request", "Create a responsive website for {{project}} with home, about and contact pages; write the pages, navigation and copy in the plan with acceptance checks for links, layout at mobile and desktop widths and accessibility, and list any unknown content.", "Crea una web adaptable para {{project}} con páginas de inicio, acerca de y contacto; escribe en la nota las páginas, la navegación y los textos con criterios de aceptación de enlaces, diseño en anchos móvil y escritorio y accesibilidad, y enumera el contenido que falte.", "أنشئ موقعًا متجاوبًا لـ {{project}} بصفحات الرئيسية وحول والاتصال؛ واكتب في الملاحظة الصفحات والتنقل والنصوص مع فحوص قبول للروابط والتخطيط بعرض الجوال وسطح المكتب وإمكانية الوصول، واسرد أي محتوى مجهول."],
   ["template.create.game-2d.name", "Create a 2D game prototype", "Crea un prototipo de juego 2D", "إنشاء نموذج لعبة ثنائية الأبعاد"],
   ["template.create.game-2d.request", "Create a 2D game prototype for {{project}} with one level, a playable character, a win condition and a restart flow; write controls, states, physics and acceptance tests in the plan and list the assets or rules that remain unknown.", "Crea un prototipo de juego 2D para {{project}} con un nivel, un personaje jugable, una condición de victoria y un flujo de reinicio; escribe en la nota los controles, estados, física y pruebas de aceptación, y enumera los recursos o reglas que sigan siendo incógnita.", "أنشئ نموذج لعبة ثنائية الأبعاد لـ {{project}} بمستوى واحد وشخصية قابلة للعب وشرط فوز وتدفق إعادة تشغيل؛ واكتب في الملاحظة التحكم والحالات والفيزياء واختبارات القبول، واسرد الأصول أو القواعد التي تبقى مجهولة."],
+  ["template.create.game-3d-assets.name", "Create local 3D game assets", "Crea assets 3D locales para el juego", "إنشاء أصول ثلاثية الأبعاد محلية للعبة"],
+  ["template.create.game-3d-assets.request", "Create local 3D game assets for {{project}} with Sculta and Blender: generate GLB models, PNG textures and SVG icons into the project's media folder with provenance sidecars, and write the asset list, sandboxed generation steps and acceptance checks with evidence in the plan.", "Crea recursos 3D locales para el juego de {{project}} con Sculta y Blender: genera modelos GLB, texturas PNG e iconos SVG en la carpeta de medios del proyecto con sidecars de procedencia, y escribe en la nota la lista de recursos, los pasos de generación en sandbox y los criterios de aceptación con evidencia.", "أنشئ أصولًا ثلاثية الأبعاد محلية للعبة {{project}} باستخدام Sculta وBlender: ولّد نماذج GLB وخامات PNG وأيقونات SVG في مجلد الوسائط الخاص بالمشروع مع ملفات وصف المصدر، واكتب في الملاحظة قائمة الأصول وخطوات التوليد المعزولة وفحوص القبول مع الدليل."],
   ["template.create.desktop-tool.name", "Create a desktop utility", "Crea una utilidad de escritorio", "إنشاء أداة سطح مكتب"],
   ["template.create.desktop-tool.request", "Create a desktop utility for {{project}} that reads a folder and exports a CSV and Markdown report; define the input, output and error contract in the plan and prove it with acceptance tests for missing, empty and large folders.", "Crea una utilidad de escritorio para {{project}} que lea una carpeta y exporte un informe en CSV y Markdown; define en la nota el contrato de entrada, salida y errores, y demuéstralo con pruebas de aceptación para carpetas ausentes, vacías y grandes.", "أنشئ أداة سطح مكتب لـ {{project}} تقرأ مجلدًا وتصدّر تقريرًا بصيغة CSV وMarkdown؛ وعرّف في الملاحظة عقد الإدخال والإخراج والأخطاء، وأثبته باختبارات قبول للمجلدات المفقودة والفارغة والكبيرة."],
   ["template.compare.versions.name", "Compare two versions of a format", "Compara dos versiones de un formato", "مقارنة نسختين من صيغة"],

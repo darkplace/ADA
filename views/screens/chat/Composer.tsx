@@ -1,10 +1,12 @@
-import { computed, cleanup, effect, Image, signal, Text, token, View } from "nsh";
+import { computed, cleanup, effect, Image, signal, Text, token, untracked, View } from "nsh";
 import { Button, Command, Input, Popover, type CommandEntry, type CommandGroup, type CommandItem } from "nsh/base";
 import {
+  applyComposerSeed,
   cancelChat,
   chatError,
   clearComposer,
   composerDraft,
+  composerSeed,
   composerAttachments,
   composerMedia,
   currentProject,
@@ -26,6 +28,9 @@ import { fmtBytes, fmtCompact } from "../../format";
 import { GLYPH_SIZE, Glyph } from "../../glyph";
 import {
   commandCodeCredential,
+  credentialBlocksModel,
+  credentialSendMessage,
+  credentialStatusTip,
   hiddenModels,
   isCommandCodeProvider,
   isOpenCodeProvider,
@@ -36,14 +41,18 @@ import {
   modelFavorites,
   modelFree,
   modelKey,
+  modelMaxOutputFor,
   modelOffered,
   modelPrefsRevision,
   modelRecents,
   modelRouteFor,
   opencodeCliReady,
+  pairForDisplay,
   pendingAgent,
-  providerAccessRoutes,
+  providerCredentialRejected,
   providerModelsFreeMap,
+  providerOpenCatalog,
+  providerReady,
   rememberModel,
   selectedTaskId,
   settingBool,
@@ -125,19 +134,34 @@ const providerModelsOf = (provider: Provider, detected: readonly string[]): stri
   return provider.defaultModel === "" || !modelOffered(provider, provider.defaultModel) ? [] : [provider.defaultModel];
 };
 
-/** A provider is ready from the snapshot's real availability or a reported route, never a free heuristic. */
-const providerReady = (provider: Provider): boolean =>
-  provider.available === true || providerAccessRoutes(provider).length > 0;
+/** A provider's credential source as a Tip suffix, without repeating itself. */
+function withCredentialSource(base: string, provider: Provider): string {
+  const tip = credentialStatusTip(provider);
+  if (tip === "") return base;
+  return base === "" ? tip : `${base} · ${tip}`;
+}
 
 /** The short explanation behind a provider's status dot: installed CLI, credentials or availability. */
 function providerStatusTip(provider: Provider): string {
+  if (providerCredentialRejected(provider)) {
+    return credentialStatusTip(provider) || t("providers.rejectedHint");
+  }
   if (isOpenCodeProvider(provider.id)) {
-    return opencodeCliReady(provider) ? t("opencode.cliTip") : t("opencode.cliMissingHint");
+    return withCredentialSource(
+      opencodeCliReady(provider) ? t("opencode.cliTip") : t("opencode.cliMissingHint"),
+      provider,
+    );
   }
   if (isCommandCodeProvider(provider.id)) {
-    return provider.available === true && commandCodeCredential(provider) ? t("commandcode.keyTip") : t("commandcode.credentialHint");
+    return withCredentialSource(
+      provider.available === true && commandCodeCredential(provider) ? t("commandcode.keyTip") : t("commandcode.credentialHint"),
+      provider,
+    );
   }
-  return providerReady(provider) ? t("models.providerReady") : t("models.providerUnavailable");
+  return withCredentialSource(
+    providerReady(provider) ? t("models.providerReady") : t("models.providerUnavailable"),
+    provider,
+  );
 }
 
 const itemId = (kind: string, provider: string, model: string): string => `${kind}\u0000${provider}\u0000${model}`;
@@ -172,6 +196,7 @@ function buildPickerCatalog(
   expandedOverrides: Record<string, boolean> | null,
 ): PickerCatalog {
   const providers = snapshot().providers;
+  const activeProviderRow = providers.find((provider) => provider.id === currentProvider) ?? null;
   const detected = providerModelsMap();
   const key: unknown[] = [
     providers, detected, favorites, recents, hidden, revision, showHidden, query, lang(), active,
@@ -275,7 +300,14 @@ function buildPickerCatalog(
     for (const row of allRows) addModelItem("model", row, row.providerLabel);
     const needle = typed.toLowerCase();
     const exactMatch = [...refs.values()].some((ref) => ref.model.toLowerCase() === needle);
-    if (!exactMatch) {
+    // A typed foreign id is offered only for an open catalog: a closed provider never invents an option,
+    // and a rejected credential never offers a model for a turn.
+    if (
+      !exactMatch &&
+      providerOpenCatalog(currentProvider) &&
+      activeProviderRow !== null &&
+      !providerCredentialRejected(activeProviderRow)
+    ) {
       const id = "custom";
       items.push({
         id,
@@ -352,6 +384,11 @@ function ModelPaletteRow(props: {
     const value = tokens();
     return value === null ? null : fmt(t("models.contextCtx"), { value: fmtCompact(value) });
   };
+  const maxOutput = (): number | null => modelMaxOutputFor(provider, model);
+  const maxOutputText = (): string | null => {
+    const value = maxOutput();
+    return value === null ? null : fmt(t("models.maxOutput"), { value: fmtCompact(value) });
+  };
   const caps = () => modelCaps(provider, model);
   const cliRoute = (): boolean => isOpenCodeProvider(provider) && modelRouteFor(provider, model) === "cli";
   const groupLabel = (): string => props.entry.group ?? props.choice.providerLabel;
@@ -361,6 +398,8 @@ function ModelPaletteRow(props: {
     if (cliRoute()) parts.push(t("opencode.cliTip"));
     const ctx = context();
     if (ctx !== null) parts.push(ctx);
+    const maxOut = maxOutputText();
+    if (maxOut !== null) parts.push(maxOut);
     const levels = modelEffortsFor(provider, model);
     parts.push(levels.length === 0 ? t("providers.noEfforts") : `${t("settings.effort")}: ${levels.join(", ")}`);
     return parts.join(" · ");
@@ -407,6 +446,14 @@ function ModelPaletteRow(props: {
         ) : null}
         {context() === null ? null : (
           <Text class="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{context() ?? ""}</Text>
+        )}
+        {maxOutputText() === null ? null : (
+          <Text
+            class="shrink-0 font-mono text-xs tabular-nums text-muted-foreground"
+            accessibilityLabel={`agent-max-output ${provider} ${model}`}
+          >
+            {maxOutputText() ?? ""}
+          </Text>
         )}
       </View>
       <Tip tip={fullTip(favorite() ? t("models.favoriteRemove") : t("models.favoriteAdd"))}>
@@ -481,18 +528,21 @@ export function AgentPicker(props?: AgentPickerProps) {
   const showHidden = signal(false);
   const task = () => currentTask();
   const controlled = props?.provider !== undefined;
-  const provider = (): string => {
+  const rawProvider = (): string => {
     if (props?.provider) return props.provider();
     const current = task();
     if (current === null) return "";
     return pendingAgent("task", current.id)?.provider ?? current.provider ?? "";
   };
-  const model = (): string => {
+  const rawModel = (): string => {
     if (props?.model) return props.model();
     const current = task();
     if (current === null) return "";
     return pendingAgent("task", current.id)?.model ?? current.model ?? "";
   };
+  const pair = () => pairForDisplay(rawProvider(), rawModel());
+  const provider = (): string => pair().provider;
+  const model = (): string => pair().model;
   const locked = (): boolean => (props?.disabled ? props.disabled() : controlled ? false : taskLocked());
   const activeKey = (): string => (controlled || task() !== null ? modelKey(provider(), model()) : "");
   const refreshModels = (): void => {
@@ -531,17 +581,22 @@ export function AgentPicker(props?: AgentPickerProps) {
   const providerRoutesCli = (): boolean => isOpenCodeProvider(provider()) && modelRouteFor(provider(), modelText()) === "cli";
   const currentEffort = (): string => (props?.effort ? props.effort() : effortOf(task()));
   const pickerTip = (): string => {
+    const current = entry();
+    const credentialTip = current === null ? "" : credentialStatusTip(current);
+    const credential = credentialTip === "" ? "" : ` · ${credentialTip}`;
+    if (modelText() === "") return `${providerText()} · ${t("integrations.local.noModel")}${credential}`;
     const base = `${providerText()} / ${modelText()}`;
-    if (modelText() === "") return base;
     const flags: string[] = [];
     if (modelFree(provider(), modelText())) flags.push(t("models.freeTip"));
     if (providerRoutesCli()) flags.push(t("opencode.cliRoute"));
     const marks = flags.length === 0 ? "" : ` · ${flags.join(" · ")}`;
     const tokens = modelContextFor(provider(), modelText());
     const context = tokens === null ? "" : ` · ${fmt(t("models.contextCtx"), { value: fmtCompact(tokens) })}`;
+    const maxOutput = modelMaxOutputFor(provider(), modelText());
+    const maxOut = maxOutput === null ? "" : ` · ${fmt(t("models.maxOutput"), { value: fmtCompact(maxOutput) })}`;
     const raw = modelEffortsFor(provider(), modelText());
-    if (raw.length === 0) return `${base}${marks}${context} · ${t("providers.noEfforts")}`;
-    return `${base}${marks}${context} · ${effortLabel(resolveEffort(currentEffort(), effortLevels(raw, true)))}`;
+    if (raw.length === 0) return `${base}${marks}${context}${maxOut} · ${t("providers.noEfforts")}${credential}`;
+    return `${base}${marks}${context}${maxOut} · ${effortLabel(resolveEffort(currentEffort(), effortLevels(raw, true)))}${credential}`;
   };
   const pickerData = computed(() =>
     buildPickerCatalog(
@@ -560,10 +615,11 @@ export function AgentPicker(props?: AgentPickerProps) {
   const chooseModel = (nextProvider: string, nextModel: string): void => {
     agentOpen.set(false);
     agentQuery.set("");
-    if (props?.onSelect) props.onSelect(nextProvider, nextModel);
-    else setTaskAgent(nextProvider, nextModel);
-    rememberModel(nextProvider, nextModel);
-    if (nextProvider !== "") fetchProviderModels(nextProvider);
+    const chosen = pairForDisplay(nextProvider, nextModel);
+    if (props?.onSelect) props.onSelect(chosen.provider, chosen.model);
+    else setTaskAgent(chosen.provider, chosen.model);
+    rememberModel(chosen.provider, chosen.model);
+    if (chosen.provider !== "") fetchProviderModels(chosen.provider);
   };
   const chooseChoice = (choice: PickerChoice | undefined): void => {
     if (choice === undefined) return;
@@ -690,7 +746,7 @@ export function AgentPicker(props?: AgentPickerProps) {
                     style={{ flexGrow: 2, flexShrink: 1, flexBasis: 0, minWidth: 40 }}
                     accessibilityLabel="agent-model"
                   >
-                    {modelText() === "" ? t("models.choose") : modelLabel(modelText())}
+                    {modelText() === "" ? t("integrations.local.noModel") : modelLabel(modelText())}
                   </Text>
                   {modelText() !== "" && modelFree(provider(), modelText()) ? (
                     <View
@@ -771,7 +827,7 @@ export function AgentPicker(props?: AgentPickerProps) {
     >
       <View class="min-w-0 flex-1 flex-row items-center gap-1 px-2" accessibilityLabel="agent-picker">
         <ProviderLogo provider={provider()} size={GLYPH_SIZE.logo} tone="neutral" />
-        <Text class="min-w-0 max-w-40 truncate text-xs text-muted-foreground" accessibilityLabel="agent-current">{`${providerText()} / ${modelText()}`}</Text>
+        <Text class="min-w-0 max-w-40 truncate text-xs text-muted-foreground" accessibilityLabel="agent-current">{`${providerText()} · ${modelText() === "" ? t("integrations.local.noModel") : modelText()}`}</Text>
       </View>
     </If>
   );
@@ -786,21 +842,24 @@ export function AgentPicker(props?: AgentPickerProps) {
 export function EffortPicker(props?: EffortPickerProps) {
   const task = () => currentTask();
   const controlled = props?.provider !== undefined;
-  const provider = (): string | undefined => {
+  const rawProvider = (): string | undefined => {
     if (props?.provider) return props.provider();
     const current = task();
     if (current === null) return undefined;
     return pendingAgent("task", current.id)?.provider ?? current.provider;
   };
-  const model = (): string | undefined => {
+  const rawModel = (): string | undefined => {
     if (props?.model) return props.model();
     const current = task();
     if (current === null) return undefined;
     return pendingAgent("task", current.id)?.model ?? current.model;
   };
+  const pair = () => pairForDisplay(rawProvider() ?? "", rawModel() ?? "");
+  const provider = (): string => pair().provider;
+  const model = (): string => pair().model;
   const locked = (): boolean => (props?.disabled ? props.disabled() : controlled ? false : taskLocked());
   const efforts = () => modelEffortsFor(provider(), model());
-  const options = stableEffortLevels("effort-select", efforts, true);
+  const options = stableEffortLevels("effort-select", provider, model, efforts, true);
   const activeEffort = () => resolveEffort(props?.effort ? props.effort() : effortOf(task()), options());
   const chooseEffort = (effort: string): void => {
     if (props?.onSelect) props.onSelect(effort);
@@ -828,6 +887,17 @@ export function EffortPicker(props?: EffortPickerProps) {
       </View>
     </If>
   );
+}
+
+/** The provider the open task will use: its pending pick or the snapshot's effective pair. */
+function taskProviderRow(): { provider: Provider; model: string } | null {
+  const current = currentTask();
+  if (current === null) return null;
+  const pending = pendingAgent("task", current.id);
+  const id = pending?.provider ?? current.provider ?? "";
+  const row = snapshot().providers.find((provider) => provider.id === id) ?? null;
+  if (row === null) return null;
+  return { provider: row, model: pending?.model ?? current.model ?? "" };
 }
 
 /** What the box says while it is empty: a turn running, a task waiting on the person, or the usual prompt. */
@@ -859,11 +929,22 @@ export function Composer() {
   cleanup(() => {
     composerInput = null;
   });
+  effect(() => {
+    composerSeed();
+    const id = selectedTaskId();
+    if (id !== null) untracked(() => applyComposerSeed(id));
+  });
   const contentHeight = signal(52);
   let pendingLargePaste: { taskId: string; previous: string } | null = null;
+  const blockedProvider = (): Provider | null => {
+    const agent = taskProviderRow();
+    return agent !== null && credentialBlocksModel(agent.provider, agent.model) ? agent.provider : null;
+  };
+  const credentialBlocked = (): boolean => blockedProvider() !== null;
+  const credentialMessage = (): string => credentialSendMessage(blockedProvider()) || t("providers.rejectedHint");
   const submit = () => {
     const id = selectedTaskId();
-    if (id === null) return;
+    if (id === null || credentialBlocked()) return;
     const value = composerDraft(id).trim();
     const files = (composerAttachments()[id] ?? []).length;
     const media = (composerMedia()[id] ?? []).length;
@@ -880,8 +961,16 @@ export function Composer() {
     (composerMedia()[selectedTaskId() ?? ""] ?? []).length === 0;
   const projectId = () => currentProject()?.id ?? "";
   return (
-    <View class="shrink-0 gap-2 px-5 pb-3 pt-1" accessibilityLabel="composer">
+    <View class="shrink-0 gap-2 px-6 pb-3 pt-1" accessibilityLabel="composer">
       <TurnStatus />
+      {credentialBlocked() ? (
+        <Tip tip={fullTip(credentialMessage())} class="shrink-0 self-start">
+          <View class="flex-row items-center gap-1.5" accessibilityLabel="composer-credential-rejected">
+            <Glyph name="CircleAlert" size={GLYPH_SIZE.action} tone="warning" />
+            <Text class="min-w-0 text-xs text-warning">{t("credentials.state.rejected")}</Text>
+          </View>
+        </Tip>
+      ) : null}
       {chatError() !== null && (chatError()?.taskId === (selectedTaskId() ?? "") || chatError()?.taskId === "") ? (
         <ErrorBanner label="chat-error" text={chatError()?.message ?? ""} />
       ) : null}
@@ -1023,12 +1112,12 @@ export function Composer() {
                 if (current !== null) cancelChat(current);
               }}
             ><Glyph name="CircleStop" size={15} tone="neutral" /></Button></Tip> : null}
-            <Tip tip={fullTip(t("chat.send"))}>
+            <Tip tip={fullTip(credentialBlocked() ? credentialMessage() : t("chat.send"))}>
               <Button
                 ref={fitRef("composer-send")}
                 accessibilityLabel="send-message"
-                disabled={empty()}
-                style={{ backgroundColor: token("primary"), opacity: empty() ? 0.5 : 1 }}
+                disabled={empty() || credentialBlocked()}
+                style={{ backgroundColor: token("primary"), opacity: empty() || credentialBlocked() ? 0.5 : 1 }}
                 disabledStyle={{ backgroundColor: token("primary"), opacity: 0.5 }}
                 onPress={submit}
                 class={`size-8 items-center justify-center bg-primary hover:bg-primary/90 active:opacity-90 ${FOCUS} ${DISABLED} ${round("control")}`}

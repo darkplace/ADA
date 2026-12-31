@@ -549,6 +549,8 @@ pub fn build_with_hooks(
         .projects
         .iter()
         .map(|p| {
+            let project_pair =
+                crate::pair::effective_project_pair(p.provider.as_str(), &p.model, &data.model_catalog);
             json!({
                 "id": p.id,
                 "name": p.name,
@@ -560,7 +562,7 @@ pub fn build_with_hooks(
                 "targetPath": p.target_path,
                 "targetEngines": crate::target::engines(p.target_kind),
                 "provider": p.provider.as_str(),
-                "model": p.model,
+                "model": project_pair.model,
                 "updatedAt": p.updated_at,
                 "createdAt": p.created_at,
                 "sortOrder": p.sort_order,
@@ -618,26 +620,40 @@ pub fn build_with_hooks(
         .iter()
         .map(|t| {
             let project = data.projects.iter().find(|p| p.id == t.project_id);
+            let pair = crate::pair::effective_task_pair(t, project, &data.model_catalog);
+            let own_provider = t.provider.as_ref().map_or("", |p| p.as_str());
+            let model_owner = if own_provider.trim().is_empty() {
+                project.map_or("", |p| p.provider.as_str())
+            } else {
+                own_provider
+            };
+            let own_model = if crate::pair::model_compatible(
+                model_owner,
+                &t.model,
+                &data.model_catalog,
+            ) {
+                t.model.trim()
+            } else {
+                ""
+            };
+            let total_cost = t.cost_usd + t.specialist_cost_usd;
+            let cost_known =
+                task_cost_known(data, &t.id, &pair.provider, &pair.model, total_cost);
             json!({
                 "id": t.id,
                 "projectId": t.project_id,
                 "title": t.effective_title(),
                 "state": t.state.as_str(),
-                "provider": t.provider.as_ref()
-                    .or(project.map(|p| &p.provider))
-                    .map_or("", |p| p.as_str()),
-                "model": if t.model.is_empty() {
-                    project.map_or("", |p| p.model.as_str())
-                } else {
-                    t.model.as_str()
-                },
+                "provider": pair.provider,
+                "model": pair.model,
                 "tokensIn": t.tokens_in,
                 "tokensOut": t.tokens_out,
-                "costUsd": t.cost_usd + t.specialist_cost_usd,
+                "costUsd": total_cost,
+                "costKnown": cost_known,
                 "updatedAt": t.updated_at,
                 "createdAt": t.created_at,
-                "ownProvider": t.provider.as_ref().map_or("", |p| p.as_str()),
-                "ownModel": t.model,
+                "ownProvider": own_provider,
+                "ownModel": own_model,
                 "permissionMode": t.permission_mode.effective_str(),
                 "inWork": t.in_work,
                 "pinned": t.pinned,
@@ -652,18 +668,29 @@ pub fn build_with_hooks(
                 // the card cannot be rebuilt from the event list alone: the pending question
                 // travels here, as the legacy's `live.questions` does for its open task.
                 "questions": pending_questions(data, t),
+                // Questions already settled, derived from persisted event pairs so the transcript
+                // keeps their compact line after a reload or restart.
+                "answeredQuestions": answered_questions(data, t),
             })
         })
         .collect();
     let settings = data.effective_settings();
     let selected_model_raw = data.providers.selected.model.trim();
-    let selected_visible = match data.providers.selected.provider.as_str() {
-        "opencode" => opencode_model_route_for(data, selected_model_raw).is_some(),
-        "opencode-go" => provider_has_key(data, "opencode-go"),
-        "commandcode" => provider_has_key(data, "commandcode"),
-        _ => true,
-    };
-    let selected_model_snapshot = if selected_visible {
+    let selected_provider = data.providers.selected.provider.as_str();
+    let selected_visible =
+        model_route_for(data, selected_provider, selected_model_raw).is_some();
+    let selected_model_snapshot = if selected_visible
+        && !selected_model_raw.is_empty()
+        && crate::pair::model_compatible(
+            selected_provider,
+            selected_model_raw,
+            &data.model_catalog,
+        )
+        && (crate::pair::is_open_catalog_provider(selected_provider)
+            || provider_models(data, selected_provider)
+                .iter()
+                .any(|model| model == selected_model_raw))
+    {
         selected_model_raw
     } else {
         ""
@@ -673,44 +700,35 @@ pub fn build_with_hooks(
         .iter()
         .map(|preset| {
             let has_key = provider_has_key(data, preset.id);
-            let available = provider_available(data, preset.id);
+            let fact = credential_fact(data, preset.id);
+            let available = fact.state != crate::providers::CredentialState::Rejected
+                && provider_available(data, preset.id);
             let models = if available {
                 provider_models(data, preset.id)
             } else {
                 Vec::new()
             };
             let selected_model = selected_model_snapshot;
+            let open_catalog = crate::pair::is_open_catalog_provider(preset.id);
             let default_model = if available
                 && data.providers.selected.provider == preset.id
                 && !selected_model.is_empty()
-                && models.iter().any(|model| model == selected_model)
+                && (open_catalog || models.iter().any(|model| model == selected_model))
             {
                 selected_model.to_owned()
             } else {
                 String::new()
             };
-            // The provider row's `efforts`/`effortSupported` describe its default model with the
-            // same declared-only rule as `modelEfforts`: no levels means `efforts: null` and
-            // `effortSupported: false`, never an invented eight-level list. Per-model truth lives
-            // in `snapshot.modelEfforts` and `snapshot.effortSupported`.
-            let default_levels = if default_model.is_empty() || !available {
-                Vec::new()
-            } else {
-                builtin_levels(data, preset.id, &default_model)
-            };
-            let effort_supported = !default_levels.is_empty();
-            let efforts = if effort_supported {
-                serde_json::json!(default_levels)
-            } else {
-                Value::Null
-            };
+            // Provider rows never advertise a provider-wide effort list. Per-model truth travels
+            // only in `snapshot.modelEfforts` and `snapshot.effortSupported`.
             let base_url = crate::providers::resolve(&settings, preset.id)
                 .map(|resolved| resolved.base_url)
                 .filter(|url| !url.trim().is_empty())
                 .unwrap_or_else(|| preset.base_url.to_owned());
+            let key_usable = has_key && fact.state != crate::providers::CredentialState::Rejected;
             let access: Vec<&str> = if preset.id == "opencode" {
                 let mut routes = Vec::new();
-                if has_key {
+                if key_usable {
                     routes.push("key");
                 }
                 if opencode_cli_ready {
@@ -734,13 +752,16 @@ pub fn build_with_hooks(
                 "available": available,
                 "defaultModel": default_model,
                 "models": models,
+                "openCatalog": open_catalog,
                 "keyPlaceholder": preset.key_placeholder,
-                "efforts": efforts,
-                "effortSupported": effort_supported,
+                "efforts": Value::Null,
+                "effortSupported": false,
                 "contextTokens": Value::Null,
                 "billed": Value::Null,
                 "sessionHeader": preset.session_header,
                 "hasKey": has_key,
+                "credentialSource": fact.source.as_str(),
+                "credentialState": fact.state.as_str(),
                 // Effective access routes (paid API key path vs official CLI path) and the CLI
                 // session fact, so the views never derive readiness from `keyRequired`/free.
                 "access": access,
@@ -844,6 +865,7 @@ pub fn build_with_hooks(
         // Per-provider/model free flag and declared capabilities, only for visible models.
         object.insert("modelFree".into(), model_free(data));
         object.insert("modelCaps".into(), model_caps(data));
+        object.insert("modelMaxOutputs".into(), model_max_outputs(data));
         // Stable per-model effective route (`key` paid API vs `cli` official OpenCode CLI).
         object.insert("modelRoutes".into(), model_routes(data));
         object.insert("theme".into(), theme);
@@ -869,6 +891,12 @@ pub fn build_with_hooks(
         object.insert(
             "runtimeEnv".into(),
             crate::runtime_env::current().snapshot_json(),
+        );
+        // Per-field Sculta/Blender detection from the runtime snapshot; refreshed on startup and
+        // on sculta.status/runtime_env changes. Views gate local-asset suggestions on `localReady`.
+        object.insert(
+            "gameAssets".into(),
+            crate::runtime_env::current().game_assets.json(),
         );
         object.insert("mediaBaseUrl".into(), Value::Null);
         object.insert(
@@ -917,11 +945,21 @@ fn effective_doc(data: &AppData) -> std::borrow::Cow<'_, serde_json::Map<String,
     }
 }
 
+/// Shared credential fact for one provider under the effective settings document.
+fn credential_fact(data: &AppData, provider: &str) -> crate::providers::CredentialFact {
+    let doc = effective_doc(data);
+    data.providers.credential_fact_for(doc.as_ref(), provider)
+}
+
 /// Availability from the single shared rule: stored key, ready provider CLI route (for `opencode`
 /// this is the cached fail-closed `--version` probe, never a live process from the snapshot; Command
 /// Code is key-only), or configured endpoint with a real detection whose cached URL matches the
-/// current setting. `free_tier`/`key_required:false` alone never make a provider available.
+/// current setting. `free_tier`/`key_required:false` alone never make a provider available. A
+/// rejected credential never authorizes a provider until the credential changes.
 fn provider_available(data: &AppData, provider: &str) -> bool {
+    if credential_fact(data, provider).state == crate::providers::CredentialState::Rejected {
+        return false;
+    }
     let has_key = provider_has_key(data, provider);
     let doc = effective_doc(data);
     let cli_ready = |binary: &str| match binary {
@@ -947,6 +985,9 @@ fn provider_catalog_visible(data: &AppData, provider: &str) -> bool {
 /// free models are CLI-routed-only; paid OpenCode models need the real Console key. Other
 /// free-tier providers keep their existing no-key free catalog exposure.
 fn model_route_for(data: &AppData, provider: &str, model: &str) -> Option<crate::providers::ModelRoute> {
+    if !crate::pair::model_compatible(provider, model, &data.model_catalog) {
+        return None;
+    }
     if !provider_catalog_visible(data, provider) {
         return None;
     }
@@ -1000,14 +1041,7 @@ fn builtin_model_visible(data: &AppData, provider: &str, model: &str) -> bool {
 /// substitutes are merged in.
 fn provider_models(data: &AppData, provider: &str) -> Vec<String> {
     let mut catalog_models = data.model_catalog.models_for(provider);
-    if provider == "opencode" {
-        catalog_models.retain(|model| opencode_model_route_for(data, model).is_some());
-    } else if provider_catalog_visible(data, provider) && free_tier_without_key(data, provider) {
-        catalog_models
-            .retain(|model| data.model_catalog.free_for(provider, model) == Some(true));
-    } else if !provider_catalog_visible(data, provider) {
-        return Vec::new();
-    }
+    catalog_models.retain(|model| model_route_for(data, provider, model).is_some());
     catalog_models
 }
 
@@ -1020,60 +1054,20 @@ fn builtin_levels(data: &AppData, provider: &str, model: &str) -> Vec<String> {
     data.model_catalog.efforts_for(provider, model)
 }
 
-/// User-declared efforts and normalized key for a configured custom provider matching `provider`
-/// (either `custom:<id>` or its raw `<id>`).
-fn custom_declared_efforts(data: &AppData, provider: &str) -> Option<(String, Vec<String>)> {
-    let entries = data.settings.get("customProviders").and_then(Value::as_array)?;
-    let provider = provider.trim();
-    if provider.is_empty() {
-        return None;
-    }
-    let entry = entries.iter().find(|entry| {
-        entry.get("id").and_then(Value::as_str).is_some_and(|raw| {
-            let raw = raw.trim();
-            raw == provider || format!("custom:{raw}") == provider
-        })
-    })?;
-    let raw = entry.get("id").and_then(Value::as_str)?.trim();
-    let key = if raw.starts_with("custom:") {
-        raw.to_owned()
-    } else {
-        format!("custom:{raw}")
-    };
-    let declared = entry
-        .get("efforts")
-        .and_then(Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|level| !level.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    Some((key, declared))
-}
-
-/// Declared levels for any provider/model, including configured custom providers (whose
-/// user-declared list is honored when the endpoint cache declares none). Never invents levels.
+/// Declared levels for any provider/model from the inspected per-model metadata only. A legacy
+/// `customProviders[].efforts` value is never applied. Never invents levels.
 fn declared_levels(data: &AppData, provider: &str, model: &str) -> Vec<String> {
     let model = model.trim();
     if model.is_empty() {
         return Vec::new();
     }
-    if let Some((key, declared)) = custom_declared_efforts(data, provider) {
-        let mut levels = if provider_has_key(data, &key) {
-            data.model_catalog.efforts_for(&key, model)
-        } else {
-            Vec::new()
-        };
-        if levels.is_empty() {
-            levels = declared;
-        }
-        return levels;
+    if ada_llm::find(provider).is_some() {
+        builtin_levels(data, provider, model)
+    } else if provider_catalog_visible(data, provider) {
+        data.model_catalog.efforts_for(provider, model)
+    } else {
+        Vec::new()
     }
-    builtin_levels(data, provider, model)
 }
 
 /// Builds `snapshot.modelEfforts` and `snapshot.effortSupported`:
@@ -1103,25 +1097,9 @@ fn model_efforts(data: &AppData) -> (Value, Value) {
     }
     if let Some(custom) = data.settings.get("customProviders").and_then(Value::as_array) {
         for entry in custom {
-            let Some(raw) = entry.get("id").and_then(Value::as_str) else {
+            let Some(key) = crate::providers::custom_provider_id_for_entry(entry) else {
                 continue;
             };
-            let key = if raw.starts_with("custom:") {
-                raw.trim().to_owned()
-            } else {
-                format!("custom:{}", raw.trim())
-            };
-            let declared: Vec<String> = entry
-                .get("efforts")
-                .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(Value::as_str)
-                        .filter(|level| !level.trim().is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
             if !provider_available(data, &key) {
                 continue;
             }
@@ -1131,10 +1109,7 @@ fn model_efforts(data: &AppData) -> (Value, Value) {
             }
             let provider = out.entry(key.clone()).or_default();
             for model in catalog_models {
-                let mut levels = data.model_catalog.efforts_for(&key, &model);
-                if levels.is_empty() && !declared.is_empty() {
-                    levels = declared.clone();
-                }
+                let levels = data.model_catalog.efforts_for(&key, &model);
                 provider.insert(model, levels);
             }
         }
@@ -1275,13 +1250,8 @@ fn model_contexts(data: &AppData) -> Value {
     }
     if let Some(custom) = data.settings.get("customProviders").and_then(Value::as_array) {
         for entry in custom {
-            let Some(raw) = entry.get("id").and_then(Value::as_str) else {
+            let Some(key) = crate::providers::custom_provider_id_for_entry(entry) else {
                 continue;
-            };
-            let key = if raw.starts_with("custom:") {
-                raw.trim().to_owned()
-            } else {
-                format!("custom:{}", raw.trim())
             };
             let Some(context) = entry.get("contextTokens").and_then(Value::as_u64) else {
                 continue;
@@ -1297,6 +1267,27 @@ fn model_contexts(data: &AppData) -> Value {
             for model in catalog_models {
                 provider.entry(model).or_insert(context);
             }
+        }
+    }
+    serde_json::to_value(out).unwrap_or_else(|_| json!({}))
+}
+
+/// Builds `snapshot.modelMaxOutputs`: `Record<providerId, Record<modelId, number>>` for visible
+/// provider/models only, straight from declared per-model metadata. Absent means omitted.
+fn model_max_outputs(data: &AppData) -> Value {
+    let mut out: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>> =
+        std::collections::BTreeMap::new();
+    for (provider, models) in &data.model_catalog.max_outputs {
+        if !provider_catalog_visible(data, provider) {
+            continue;
+        }
+        let visible: std::collections::BTreeMap<String, u64> = models
+            .iter()
+            .filter(|(model, _)| builtin_model_visible(data, provider, model))
+            .map(|(model, max_output)| (model.clone(), *max_output))
+            .collect();
+        if !visible.is_empty() {
+            out.insert(provider.clone(), visible);
         }
     }
     serde_json::to_value(out).unwrap_or_else(|_| json!({}))
@@ -1441,6 +1432,45 @@ fn pending_questions(data: &AppData, task: &ada_domain::Task) -> Vec<Value> {
         .collect()
 }
 
+/// The questions a task has answered: every `question.asked` event paired with the later
+/// `question.answered` event for the same `questionId`, oldest first. The record carries the
+/// asked question, who asked, when it was asked, the answer and its origin so the views can
+/// rebuild the transcript's compact line. A database that cannot be read, or a task without
+/// answered pairs, gives an empty list rather than invented records.
+fn answered_questions(data: &AppData, task: &ada_domain::Task) -> Vec<Value> {
+    let Some(store) = &data.store else {
+        return Vec::new();
+    };
+    let Ok(events) = store.events().list_for_task(&task.id) else {
+        return Vec::new();
+    };
+    let mut answered: HashMap<&str, &Event> = HashMap::new();
+    for event in events
+        .iter()
+        .filter(|event| event.kind == "question.answered")
+    {
+        if let Some(question_id) = event.payload["questionId"].as_str() {
+            answered.entry(question_id).or_insert(event);
+        }
+    }
+    events
+        .iter()
+        .filter(|event| event.kind == "question.asked")
+        .filter_map(|event| {
+            let question_id = event.payload["questionId"].as_str()?;
+            let answer = answered.get(question_id)?;
+            Some(json!({
+                "questionId": question_id,
+                "question": event.payload["question"],
+                "agent": event.payload["agent"],
+                "at": event.at,
+                "answer": answer.payload["answer"],
+                "origin": answer.payload["origin"],
+            }))
+        })
+        .collect()
+}
+
 /// Specialist reports, one row per `specialist.report` event of every loaded task, newest first.
 /// The run's other `specialist.*` events are not analyses: only a report closes a step and carries
 /// its objective and evidence. There is no table for them: when no task has a report the list is
@@ -1512,6 +1542,7 @@ fn open_task_payload(data: &AppData, id: Option<&str>) -> Value {
         return json!({
             "id": id,
             "messages": [],
+            "outcome": null,
             "events": [],
             "hasOlder": false,
             "firstEventId": null,
@@ -1539,34 +1570,49 @@ fn open_task_payload(data: &AppData, id: Option<&str>) -> Value {
         .ok()
         .map(|events| crate::task_actions::Counters::from_events(events))
         .map(|c| json!({ "calls": c.calls, "delegations": c.delegations }));
-    // The context of the last model call; unreadable events or no call give null, never zeros.
-    let max_context_tokens = data
+    // The context of the newest measurement, failed and cancelled turns included; unreadable
+    // events or no measurement give null, never zeros.
+    let (max_context_tokens, model_free) = data
         .tasks
         .iter()
         .find(|t| t.id == task_id)
-        .and_then(|t| {
+        .map(|t| {
             let project = data.projects.iter().find(|p| p.id == t.project_id);
             let provider = t
                 .provider
                 .as_ref()
-                .or_else(|| project.map(|p| &p.provider))?;
+                .map(|p| p.as_str())
+                .or_else(|| project.map(|p| p.provider.as_str()))
+                .unwrap_or("");
             let model = if t.model.trim().is_empty() {
                 project.map(|p| p.model.as_str()).unwrap_or("")
             } else {
                 t.model.as_str()
             };
-            data.model_catalog.context_for(provider.as_str(), model.trim())
-        });
+            (
+                data.model_catalog.context_for(provider, model.trim()),
+                catalog_declares_free(data, provider, model.trim()),
+            )
+        })
+        .unwrap_or((None, false));
     let context = events
         .as_ref()
         .ok()
-        .and_then(|events| context_of(events, max_context_tokens));
+        .and_then(|events| context_of(events, max_context_tokens, model_free));
     let events = events.unwrap_or_default();
+    // Terminal outcome of the task's last turn, persisted on its `chat.turn`/`chat.error` event.
+    let outcome = events
+        .iter()
+        .rev()
+        .find(|event| event.kind == "chat.turn" || event.kind == "chat.error")
+        .and_then(|event| event.payload.get("outcome").and_then(Value::as_str))
+        .map(str::to_owned);
     // Only the newest page travels; `ada.task.history` brings the rest on demand.
     let page = crate::task_history::page(&events, None, crate::task_history::EVENT_PAGE);
     json!({
         "id": id,
         "messages": message_rows(&messages.unwrap_or_default()),
+        "outcome": outcome,
         "events": page.events.iter().map(event_json).collect::<Vec<_>>(),
         "hasOlder": page.has_older,
         "firstEventId": page.first_event_id,
@@ -1582,46 +1628,107 @@ fn open_task_payload(data: &AppData, id: Option<&str>) -> Value {
 /// The event kind of one call to the model, as the engine records it.
 const MODEL_CALL_KIND: &str = "model.call";
 
-/// `{ tokensIn, cacheTokens, contextTokens?, maxContextTokens?, compacting? }` from the newest
-/// `model.call` or `chat.turn` event. A call that carries neither number is not a measurement and
-/// gives null; when only one is present the other is zero.
-fn context_of(events: &[Event], default_max_context: Option<u64>) -> Option<Value> {
-    let call = events
+/// Whether the runtime provider catalog explicitly declares this provider/model free.
+fn catalog_declares_free(data: &AppData, provider: &str, model: &str) -> bool {
+    crate::models::declared_free(&data.model_catalog, provider, model)
+}
+
+/// Whether the task's displayed cost is fully known. Persisted terminal turn events carrying
+/// `costKnown` decide; older events without it count only when they report a positive cost or the
+/// model is explicitly free in catalog metadata. No provider or model list is hardcoded.
+fn task_cost_known(
+    data: &AppData,
+    task_id: &TaskId,
+    provider: &str,
+    model: &str,
+    total_cost: f64,
+) -> bool {
+    let free = catalog_declares_free(data, provider, model);
+    let events = data
+        .store
+        .as_ref()
+        .and_then(|store| store.events().list_for_task(task_id).ok())
+        .unwrap_or_default();
+    let mut turns = 0_usize;
+    for event in events
         .iter()
-        .rev()
-        .find(|e| e.kind == MODEL_CALL_KIND || e.kind == "chat.turn")?;
-    let tokens_in = call
-        .payload
-        .get("tokensIn")
-        .or_else(|| call.payload.get("inputTokens"))
-        .and_then(Value::as_u64);
-    let cache = call.payload.get("cacheTokens").and_then(Value::as_u64);
-    let context_tokens = call
-        .payload
-        .get("contextTokens")
-        .and_then(Value::as_u64)
-        .or(tokens_in);
-    let max_context_tokens = call
-        .payload
+        .filter(|event| event.kind == "chat.turn" || event.kind == "chat.error")
+    {
+        turns += 1;
+        let known = match event.payload.get("costKnown").and_then(Value::as_bool) {
+            Some(known) => known,
+            None => {
+                free || event
+                    .payload
+                    .get("costUsd")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|cost| cost > 0.0)
+            }
+        };
+        if !known {
+            return false;
+        }
+    }
+    if turns > 0 {
+        true
+    } else {
+        free || total_cost > 0.0
+    }
+}
+
+/// `{ tokensIn, cacheTokens, contextTokens?, maxContextTokens?, costUsd, costKnown }` from the
+/// newest measurement among `model.call`, `chat.turn` and `chat.error` (failed and cancelled turns
+/// included). An event that carries no token or cache number is not a measurement; no measurement
+/// gives null. Persisted idle state never carries `compacting` (a reload never shows a stale
+/// compaction indicator).
+fn context_of(
+    events: &[Event],
+    default_max_context: Option<u64>,
+    model_free: bool,
+) -> Option<Value> {
+    let (payload, tokens_in, cache, context_tokens) = events.iter().rev().find_map(|event| {
+        if event.kind != MODEL_CALL_KIND && event.kind != "chat.turn" && event.kind != "chat.error"
+        {
+            return None;
+        }
+        let payload = &event.payload;
+        let tokens_in = payload
+            .get("tokensIn")
+            .or_else(|| payload.get("inputTokens"))
+            .and_then(Value::as_u64);
+        let cache = payload.get("cacheTokens").and_then(Value::as_u64);
+        let context_tokens = payload
+            .get("contextTokens")
+            .and_then(Value::as_u64)
+            .or(tokens_in);
+        if tokens_in.is_none() && cache.is_none() && context_tokens.is_none() {
+            return None;
+        }
+        Some((payload, tokens_in, cache, context_tokens))
+    })?;
+    let max_context_tokens = payload
         .get("maxContextTokens")
         .and_then(Value::as_u64)
         .or(default_max_context);
-    let compacting = call.payload.get("compacting").and_then(Value::as_bool);
-    if tokens_in.is_none() && cache.is_none() && context_tokens.is_none() {
-        return None;
-    }
+    let cost_usd = payload
+        .get("costUsd")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let cost_known = match payload.get("costKnown").and_then(Value::as_bool) {
+        Some(known) => known,
+        None => model_free || cost_usd > 0.0,
+    };
     let mut out = json!({
         "tokensIn": tokens_in.unwrap_or(0),
         "cacheTokens": cache.unwrap_or(0),
+        "costUsd": cost_usd,
+        "costKnown": cost_known,
     });
     if let Some(tokens) = context_tokens {
         out["contextTokens"] = json!(tokens);
     }
     if let Some(max_tokens) = max_context_tokens {
         out["maxContextTokens"] = json!(max_tokens);
-    }
-    if let Some(compacting) = compacting {
-        out["compacting"] = json!(compacting);
     }
     Some(out)
 }
@@ -1649,14 +1756,17 @@ fn message_rows(messages: &[Message]) -> Vec<Value> {
         .iter()
         .map(|message| {
             let mut row = message_json(message);
-            let call_id = message
+            let result = message
                 .evidence
                 .iter()
-                .find(|e| e.kind == EvidenceKind::ToolResult)
-                .and_then(|e| e.reference.as_deref());
-            if let (Some(id), Some(object)) = (call_id, row.as_object_mut()) {
+                .find(|e| e.kind == EvidenceKind::ToolResult);
+            if let (Some(evidence), Some(object)) = (result, row.as_object_mut())
+                && let Some(id) = evidence.reference.as_deref()
+            {
                 object.insert("callId".into(), json!(id));
+                object.insert("tool_call_id".into(), json!(id));
                 object.insert("tool".into(), json!(names.get(id)));
+                object.insert("status".into(), json!(evidence.tool_status()));
             }
             row
         })
@@ -1668,6 +1778,7 @@ fn message_json(message: &Message) -> Value {
         "id": message.id.as_str(),
         "role": message.role.as_str(),
         "body": message.body,
+        "reasoning": message.reasoning,
         "attachments": message.attachments,
         // The state this message's own controls keep (`ada.chat.context.set`); `{}` when none.
         "context": message.context,
@@ -1721,6 +1832,8 @@ fn choices(data: &AppData) -> Value {
         "limits": { "name": 200, "title": ada_domain::TASK_TITLE_MAX, "model": 200, "text": 32768 },
     })
 }
+
+
 
 
 

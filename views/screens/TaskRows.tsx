@@ -9,7 +9,7 @@ import {
   type DataTableSort,
 } from "nsh/base";
 import { GLYPH_SIZE, Glyph } from "../glyph";
-import { fmtDate, fmtInt, fmtUsd, fmtWhen } from "../format";
+import { fmtCost, fmtDate, fmtTokens, fmtWhen } from "../format";
 import { centerWidth } from "../panels";
 import { isTurning } from "../chat";
 import { openTaskCreate, openTaskEdit, openTaskView, projectTasks, selectTask, selectedProjectId, selectedTaskId, t } from "../store";
@@ -43,6 +43,9 @@ const TASK_HEADING = "whitespace-nowrap text-xs font-medium uppercase tracking-w
 export const columnViews: Record<string, ViewRef> = {};
 
 const hasMarks = (task: Task): boolean => task.inWork || task.pinned || task.archived;
+
+/** The row's price: known amounts as `fmtUsd`, unpriced tasks as the localized unknown state. */
+const costLabel = (task: Task): string => fmtCost(task.costUsd, task.costKnown, t("task.costUnknown"));
 
 /** The marks the legacy sidebar puts beside a task's name: in work, pinned, archived. */
 function Marks(props: { task: Task }) {
@@ -81,7 +84,7 @@ function MetaContent(props: { task: Task }) {
       </View>
       <View class="shrink-0 flex-row items-center gap-1.5" ref={track(`${props.task.id}:cost`)}>
         <Text class={META_LABEL}>{t("task.cost", "taskList")}</Text>
-        <Text class="font-mono text-xs tabular-nums text-foreground">{fmtUsd(props.task.costUsd)}</Text>
+        <Text class="font-mono text-xs tabular-nums text-foreground">{costLabel(props.task)}</Text>
       </View>
       <View class="shrink-0 flex-row items-center gap-1.5" ref={track(`${props.task.id}:updated`)}>
         <Text class={META_LABEL}>{t("settings.updated")}</Text>
@@ -124,7 +127,7 @@ function TaskHoverPreview(props: { task: Task; trigger: JSX.Element }) {
           <Text class="line-clamp-3 text-xs leading-relaxed text-muted-foreground">{task().request}</Text>
         ) : null}
         <View class="flex-row items-center justify-between gap-2 border-t border-border/60 pt-1.5">
-          <Text class="text-xs tabular-nums text-foreground">{fmtUsd(task().costUsd)}</Text>
+          <Text class="text-xs tabular-nums text-foreground">{costLabel(task())}</Text>
           <Text class="text-xs text-muted-foreground">{fmtWhen(task().updatedAt, t)}</Text>
         </View>
       </View>
@@ -331,8 +334,8 @@ export function TaskTable() {
     if (cell.key === "cost") {
       return (
         <View ref={track(`${task.id}:cost`)} class="min-w-0 w-full">
-          <Tip tip={fullTip(`${fmtUsd(task.costUsd)} · ${fmtInt(task.tokensIn)} → ${fmtInt(task.tokensOut)}`)} class="w-full">
-            <Text class="line-clamp-1 text-end font-mono text-xs tabular-nums text-foreground">{fmtUsd(task.costUsd)}</Text>
+          <Tip tip={fullTip(`${costLabel(task)} · ${fmtTokens(task.tokensIn)} → ${fmtTokens(task.tokensOut)}`)} class="w-full">
+            <Text class="line-clamp-1 text-end font-mono text-xs tabular-nums text-foreground">{costLabel(task)}</Text>
           </Tip>
         </View>
       );
@@ -473,8 +476,8 @@ export function TaskRowsCompact() {
     if (cell.key === "cost") {
       return (
         <View ref={track(`${task.id}:cost`)} class="min-w-0 w-full">
-          <Tip tip={fullTip(`${fmtUsd(task.costUsd)} · ${fmtInt(task.tokensIn)} → ${fmtInt(task.tokensOut)}`)} class="w-full">
-            <Text class="line-clamp-1 text-end font-mono text-xs tabular-nums text-foreground">{fmtUsd(task.costUsd)}</Text>
+          <Tip tip={fullTip(`${costLabel(task)} · ${fmtTokens(task.tokensIn)} → ${fmtTokens(task.tokensOut)}`)} class="w-full">
+            <Text class="line-clamp-1 text-end font-mono text-xs tabular-nums text-foreground">{costLabel(task)}</Text>
           </Tip>
         </View>
       );

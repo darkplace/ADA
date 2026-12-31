@@ -1,7 +1,7 @@
 // Chat: the composer's and the conversation's preferences, in the legacy tabs. They are stored in
 // the settings document; the chat screen that reads them is a later phase, and the page says so.
 import { Text, View } from "nsh";
-import { saveSettings, settingBool, settingStr, snapshot, t } from "../../store";
+import { chatAdvancedOpen, saveSettings, settingBool, settingStr, snapshot, t } from "../../store";
 import { SettingNumber, SettingPicker, SettingSelect, SettingSwitch } from "./controls";
 import { SearchableSelect, modelOptions } from "../../ui/inputs";
 import { PermissionPicker } from "../../ui/permission-picker";
@@ -65,6 +65,8 @@ export function Chat() {
         icon="Settings2"
         label="chat-advanced"
         triggerLabel="chat-advanced-toggle"
+        open={chatAdvancedOpen()}
+        onOpenChange={(open) => chatAdvancedOpen.set(open)}
         contentClass="border-t border-border/60 p-0"
       >
         <SettingNumber field="goalMaxTurns" label={t("settings.goalMaxTurns")} help={t("settings.help.goalMaxTurns")} />

@@ -86,6 +86,10 @@ pub struct Message {
     pub body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_text: Option<String>,
+    /// Model reasoning attached to this assistant step. Never shown as answer text and never sent
+    /// back to the provider as conversation history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     #[serde(default = "empty_context")]
     pub context: Value,
     #[serde(default)]
@@ -112,6 +116,12 @@ impl Message {
             }
             require_nonblank(model_text, "message.model_text")?;
         }
+        if let Some(reasoning) = &self.reasoning {
+            if self.role != MessageRole::Assistant {
+                return Err(ValidationError::Reasoning);
+            }
+            require_nonblank(reasoning, "message.reasoning")?;
+        }
         if !self.attachments.is_empty() && self.role != MessageRole::User {
             return Err(ValidationError::Attachment(
                 "only user messages may attach files",
@@ -130,7 +140,8 @@ impl Message {
                 .evidence
                 .iter()
                 .any(|e| e.kind == crate::EvidenceKind::ToolResult);
-        if !has_calls && !has_result {
+        let has_reasoning = self.reasoning.is_some();
+        if !has_calls && !has_result && !has_reasoning {
             require_nonblank(&self.body, "message.body")?;
         }
         if self.evidence.iter().any(|e| {

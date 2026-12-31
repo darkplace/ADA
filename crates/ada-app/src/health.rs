@@ -139,13 +139,18 @@ fn login_command_for(runtime: &str) -> &'static str {
     }
 }
 
-fn keyring_key(
+fn resolved_key(
     settings: &Value,
     keyring: &Result<Arc<dyn Keyring>, ada_store::KeyringError>,
     provider: &str,
-) -> Option<String> {
+) -> Option<crate::providers::ResolvedCredential> {
     let ring = keyring.as_ref().ok().map(|ring| ring.as_ref());
-    crate::providers::configured_key(settings, ring, provider)
+    crate::providers::resolve_credential(
+        settings,
+        ring,
+        provider,
+        &crate::providers::KeySources::live(),
+    )
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +162,8 @@ struct AuthStatus {
     plan: Option<String>,
     expires_at: Option<String>,
     detail: Option<String>,
+    credential_state: Option<crate::providers::CredentialState>,
+    credential_source: Option<crate::providers::CredentialSource>,
 }
 
 fn read_json_file(path: &Path) -> Option<Value> {
@@ -391,9 +398,46 @@ fn probe_opencode(ctx: &Ctx) -> AuthStatus {
     // Readiness uses the same fail-closed cached `--version` probe as snapshot/chat; binary
     // presence alone is not readiness. Console/Go keys stay separate facts for paid access.
     let ready_probe = crate::providers::opencode_cli_ready_cached();
-    let has_console = keyring_key(&ctx.settings, &ctx.keyring, "opencode").is_some();
-    let has_go = keyring_key(&ctx.settings, &ctx.keyring, "opencode-go").is_some();
-    probe_opencode_status(installed, ready_probe, has_console, has_go)
+    let console = resolved_key(&ctx.settings, &ctx.keyring, "opencode");
+    let go = resolved_key(&ctx.settings, &ctx.keyring, "opencode-go");
+    let console_fact = ctx
+        .credential_store
+        .fact_for("opencode", console.as_ref());
+    let go_fact = ctx
+        .credential_store
+        .fact_for("opencode-go", go.as_ref());
+    let rejected = console_fact.state == crate::providers::CredentialState::Rejected
+        || go_fact.state == crate::providers::CredentialState::Rejected;
+    let has_console = console.is_some()
+        && console_fact.state != crate::providers::CredentialState::Rejected;
+    let has_go =
+        go.is_some() && go_fact.state != crate::providers::CredentialState::Rejected;
+    let mut status = probe_opencode_status(installed, ready_probe, has_console, has_go);
+    if rejected {
+        let (provider, fact) =
+            if console_fact.state == crate::providers::CredentialState::Rejected {
+                ("opencode", console_fact)
+            } else {
+                ("opencode-go", go_fact)
+            };
+        status.credential_state = Some(crate::providers::CredentialState::Rejected);
+        status.credential_source = Some(fact.source);
+        let note = crate::providers::auth_rejection_message(provider, fact.source, None);
+        status.detail = Some(match status.detail.take() {
+            Some(detail) => format!("{note} {detail}"),
+            None => note,
+        });
+    } else if let Some(fact) = console.as_ref().map(|_| console_fact) {
+        status.credential_state = Some(fact.state);
+        status.credential_source = Some(fact.source);
+    } else if let Some(fact) = go.as_ref().map(|_| go_fact) {
+        status.credential_state = Some(fact.state);
+        status.credential_source = Some(fact.source);
+    } else {
+        status.credential_state = Some(crate::providers::CredentialState::Missing);
+        status.credential_source = Some(crate::providers::CredentialSource::None);
+    }
+    status
 }
 
 /// Pure Command Code health state: without a real credential (settings/keyring/env or the CLI
@@ -433,15 +477,33 @@ fn probe_commandcode(ctx: &Ctx) -> AuthStatus {
                 .or_else(|| val["account"].as_str())
                 .map(str::to_owned)
         });
-    // Resolves {env}/keyring, COMMAND_CODE_API_KEY and ~/.commandcode/auth.json apiKey.
-    let has_credential = keyring_key(&ctx.settings, &ctx.keyring, "commandcode").is_some();
+    // Resolves {env}/keyring, COMMAND_CODE_API_KEY and ~/.commandcode/auth.json apiKey or token.
+    let resolved = resolved_key(&ctx.settings, &ctx.keyring, "commandcode");
+    let fact = ctx.credential_store.fact_for("commandcode", resolved.as_ref());
+    let rejected = fact.state == crate::providers::CredentialState::Rejected;
+    let has_credential = resolved.is_some() && !rejected;
     let mut out = probe_commandcode_status(installed, has_credential);
     out.account = account;
+    out.credential_state = Some(if rejected {
+        crate::providers::CredentialState::Rejected
+    } else if resolved.is_some() {
+        crate::providers::CredentialState::Present
+    } else {
+        crate::providers::CredentialState::Missing
+    });
+    out.credential_source = Some(fact.source);
+    if rejected {
+        out.detail = Some(crate::providers::auth_rejection_message(
+            "commandcode",
+            fact.source,
+            None,
+        ));
+    }
     out
 }
 
 fn probe_runtime(runtime: &str, ctx: &Ctx) -> AuthStatus {
-    match runtime {
+    let mut status = match runtime {
         "claude" => probe_claude(),
         "codex" => probe_codex(),
         "agy" => probe_agy(),
@@ -452,7 +514,20 @@ fn probe_runtime(runtime: &str, ctx: &Ctx) -> AuthStatus {
             detail: Some(format!("Unknown runtime {runtime}")),
             ..Default::default()
         },
+    };
+    if status.credential_state.is_none() {
+        status.credential_state = Some(if status.signed_in {
+            crate::providers::CredentialState::Present
+        } else {
+            crate::providers::CredentialState::Missing
+        });
+        status.credential_source = Some(if status.signed_in {
+            crate::providers::CredentialSource::CliAuth
+        } else {
+            crate::providers::CredentialSource::None
+        });
     }
+    status
 }
 
 fn auth_status_reply(runtime: &str, action: &str, status: &AuthStatus, ok: bool, detail: Option<String>, error: Option<String>) -> Value {
@@ -512,6 +587,7 @@ fn specialist_auth(data: &Value, ctx: &Ctx) -> Value {
                         let st = probe_runtime(&runtime, ctx);
                         return auth_status_reply(&runtime, action, &st, false, None, Some(err.to_string()));
                     }
+                    ctx.credential_store.invalidate(slot_provider);
                     let st = probe_runtime(&runtime, ctx);
                     return auth_status_reply(
                         &runtime,
@@ -557,6 +633,7 @@ fn specialist_auth(data: &Value, ctx: &Ctx) -> Value {
             if let Ok(kr) = &ctx.keyring {
                 let _ = kr.delete(KEYRING_SERVICE, &provider_account(slot_provider));
             }
+            ctx.credential_store.invalidate(slot_provider);
             let cli_res = match runtime.as_str() {
                 "claude" => runtime_binary("claude").map(|b| run_capture(&b, &["auth", "logout"], CLI_TIMEOUT)),
                 "codex" => runtime_binary("codex").map(|b| run_capture(&b, &["logout"], CLI_TIMEOUT)),
@@ -656,14 +733,22 @@ fn runtime_row_with_quota(
         if auth_error_quota(pq) {
             st.signed_in = false;
             st.plan = None;
-            if runtime == "commandcode" {
+            st.credential_state = Some(crate::providers::CredentialState::Rejected);
+            if runtime != "opencode" {
                 st.ready = false;
+            }
+            if st.credential_source.is_none() {
+                st.credential_source = Some(crate::providers::CredentialSource::CliAuth);
             }
             st.detail = Some(match runtime {
                 "opencode" if st.ready => "OpenCode quota rejected the stored key. Free OpenCode models still run through the installed OpenCode CLI without sign-in.".into(),
                 "opencode" => "OpenCode quota rejected the stored key. Free OpenCode models need the OpenCode CLI readiness probe to pass.".into(),
                 "commandcode" => "Command Code needs a credential: sign in to Command Code or configure its API key in Settings > Providers.".into(),
-                _ => format!("Sign in with: {}", login_command_for(runtime)),
+                _ => pq
+                    .error
+                    .clone()
+                    .filter(|error| !error.trim().is_empty())
+                    .unwrap_or_else(|| format!("Sign in with: {}", login_command_for(runtime))),
             });
             quota = None;
         }
@@ -722,7 +807,8 @@ fn runtime_health(data: &Value, ctx: &Ctx, force: bool) -> Value {
         let settings = ctx.settings.clone();
         let io = crate::quota::Io::real(
             now,
-            Box::new(move |provider| keyring_key(&settings, &kr, provider)),
+            Some(ctx.credential_store.clone()),
+            Box::new(move |provider| resolved_key(&settings, &kr, provider)),
         );
         let q = crate::quota::Quotas::new();
         q.collect(&io)
@@ -758,6 +844,16 @@ fn runtime_health(data: &Value, ctx: &Ctx, force: bool) -> Value {
 
 /// Canonical `RuntimeHealth` row (`parity-contract-reconciliation` §1.1).
 fn runtime_row(runtime: &str, st: AuthStatus, checked_at: i64, quota: Option<Value>) -> Value {
+    let credential_state = st.credential_state.unwrap_or(if st.signed_in {
+        crate::providers::CredentialState::Present
+    } else {
+        crate::providers::CredentialState::Missing
+    });
+    let credential_source = st.credential_source.unwrap_or(if st.signed_in {
+        crate::providers::CredentialSource::CliAuth
+    } else {
+        crate::providers::CredentialSource::None
+    });
     let mut row = json!({
         "runtime": runtime,
         "installed": st.installed,
@@ -766,6 +862,8 @@ fn runtime_row(runtime: &str, st: AuthStatus, checked_at: i64, quota: Option<Val
         "ready": st.ready,
         "models": Vec::<String>::new(),
         "checkedAt": checked_at,
+        "credentialState": credential_state.as_str(),
+        "credentialSource": credential_source.as_str(),
     });
     if let Some(acc) = st.account {
         row["account"] = json!(acc);
@@ -817,6 +915,8 @@ struct ProbeTarget {
     model: String,
     base_url: String,
     api_key: Option<String>,
+    credential_source: crate::providers::CredentialSource,
+    credential_store: Option<crate::providers::CredentialStore>,
     key_required: bool,
 }
 
@@ -860,18 +960,47 @@ fn probe_openai_target(target: &ProbeTarget) -> Value {
     if let Some(key) = target.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
         headers.push(("Authorization", format!("Bearer {key}")));
     }
+    let credential = target
+        .api_key
+        .as_deref()
+        .filter(|key| !key.trim().is_empty())
+        .map(|value| crate::providers::ResolvedCredential {
+            value: value.to_owned(),
+            source: target.credential_source,
+        });
+    let record = |accepted: bool| {
+        if let (Some(store), Some(credential)) = (&target.credential_store, &credential) {
+            let fingerprint = crate::providers::credential_fingerprint(
+                &target.provider,
+                credential.source,
+                &credential.value,
+            );
+            if accepted {
+                store.mark_accepted(&target.provider, credential.source, fingerprint);
+            } else {
+                store.mark_rejected(&target.provider, credential.source, fingerprint);
+            }
+        }
+    };
     let started = Instant::now();
     match http("GET", &url, &headers, None, PROBE_TIMEOUT, 2 * 1024 * 1024) {
         Ok((status, text)) => {
             let latency_ms = started.elapsed().as_millis() as u64;
             if status == 401 || status == 403 {
+                record(false);
                 return json!({
                     "id": target.id,
                     "provider": target.provider,
                     "model": target.model,
                     "ok": false,
                     "latencyMs": latency_ms,
-                    "error": crate::models::auth_error_message(&target.provider, status),
+                    "error": crate::providers::auth_rejection_message(
+                        &target.provider,
+                        target.credential_source,
+                        Some(status),
+                    ),
+                    "credentialState": "rejected",
+                    "credentialSource": target.credential_source.as_str(),
                     "checkedAt": checked_at,
                 });
             }
@@ -923,6 +1052,7 @@ fn probe_openai_target(target: &ProbeTarget) -> Value {
                     "checkedAt": checked_at,
                 });
             }
+            record(true);
             json!({
                 "id": target.id,
                 "provider": target.provider,
@@ -959,12 +1089,18 @@ fn build_freechain_targets(ctx: &Ctx) -> Vec<ProbeTarget> {
         let free_opencode = info.id == "opencode"
             && opencode_free_by_catalog(ctx, primary_model);
         if !free_opencode && !info.base_url.trim().is_empty() && !primary_model.is_empty() {
+            let credential = resolved_key(&ctx.settings, &ctx.keyring, &info.id);
             built.push(ProbeTarget {
                 id: "primary".into(),
                 provider: info.id.clone(),
                 model: primary_model.to_owned(),
                 base_url: info.base_url,
-                api_key: keyring_key(&ctx.settings, &ctx.keyring, &info.id),
+                api_key: credential.as_ref().map(|credential| credential.value.clone()),
+                credential_source: credential
+                    .as_ref()
+                    .map(|credential| credential.source)
+                    .unwrap_or(crate::providers::CredentialSource::None),
+                credential_store: Some(ctx.credential_store.clone()),
                 key_required: info.key_required,
             });
         }
@@ -977,12 +1113,18 @@ fn build_freechain_targets(ctx: &Ctx) -> Vec<ProbeTarget> {
         let base_url = crate::providers::resolve(settings, "openrouter")
             .map(|info| info.base_url)
             .unwrap_or_default();
+        let credential = resolved_key(&ctx.settings, &ctx.keyring, "openrouter");
         built.push(ProbeTarget {
             id: "openrouter-free".into(),
             provider: "openrouter".into(),
             model: free_model,
             base_url,
-            api_key: keyring_key(&ctx.settings, &ctx.keyring, "openrouter"),
+            api_key: credential.as_ref().map(|credential| credential.value.clone()),
+            credential_source: credential
+                .as_ref()
+                .map(|credential| credential.source)
+                .unwrap_or(crate::providers::CredentialSource::None),
+            credential_store: Some(ctx.credential_store.clone()),
             key_required: true,
         });
     }
@@ -992,12 +1134,18 @@ fn build_freechain_targets(ctx: &Ctx) -> Vec<ProbeTarget> {
         .map(str::trim)
         .unwrap_or("");
     if !local_model.is_empty() && !local_base.is_empty() {
+        let credential = resolved_key(&ctx.settings, &ctx.keyring, "local");
         built.push(ProbeTarget {
             id: "local".into(),
             provider: "local".into(),
             model: local_model.to_owned(),
             base_url: crate::local::r2::openai_base_url(local_base),
-            api_key: keyring_key(&ctx.settings, &ctx.keyring, "local"),
+            api_key: credential.as_ref().map(|credential| credential.value.clone()),
+            credential_source: credential
+                .as_ref()
+                .map(|credential| credential.source)
+                .unwrap_or(crate::providers::CredentialSource::None),
+            credential_store: Some(ctx.credential_store.clone()),
             key_required: false,
         });
     }
@@ -1142,12 +1290,18 @@ where
             });
         }
     };
+    let credential = resolved_key(&ctx.settings, &ctx.keyring, provider);
     let target = ProbeTarget {
         id,
         provider: provider.to_owned(),
         model: model.to_owned(),
         base_url,
-        api_key: keyring_key(&ctx.settings, &ctx.keyring, provider),
+        api_key: credential.as_ref().map(|credential| credential.value.clone()),
+        credential_source: credential
+            .as_ref()
+            .map(|credential| credential.source)
+            .unwrap_or(crate::providers::CredentialSource::None),
+        credential_store: Some(ctx.credential_store.clone()),
         key_required,
     };
     probe(&target)

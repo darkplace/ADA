@@ -104,22 +104,33 @@ pub struct Question {
 }
 
 impl Question {
-    /// The tool's arguments, trimmed and bounded exactly as `QuestionSchema` does before the tool
-    /// body runs. A schema failure is the model's error, never a question put to the user.
+    /// The tool's arguments for a single legacy question, trimmed and bounded exactly as
+    /// `QuestionSchema` does before the tool body runs. A schema failure is the model's error,
+    /// never a question put to the user.
     pub fn parse(arguments: &str) -> Result<Self, String> {
-        let mut question: Self = serde_json::from_str(arguments)
+        let question: Self = serde_json::from_str(arguments)
             .map_err(|error| format!("Invalid question: {error}"))?;
-        question.prompt = question.prompt.trim().to_owned();
-        question.reason = question.reason.trim().to_owned();
-        if question.prompt.is_empty() || question.prompt.chars().count() > 2000 {
+        question.normalize()
+    }
+
+    fn from_value(value: Value) -> Result<Self, String> {
+        let question: Self = serde_json::from_value(value)
+            .map_err(|error| format!("Invalid question: {error}"))?;
+        question.normalize()
+    }
+
+    fn normalize(mut self) -> Result<Self, String> {
+        self.prompt = self.prompt.trim().to_owned();
+        self.reason = self.reason.trim().to_owned();
+        if self.prompt.is_empty() || self.prompt.chars().count() > 2000 {
             return Err("The question's prompt is 1–2000 characters.".into());
         }
-        if question.reason.is_empty() || question.reason.chars().count() > 1000 {
+        if self.reason.is_empty() || self.reason.chars().count() > 1000 {
             return Err("The question's reason is 1–1000 characters.".into());
         }
-        if let Some(choices) = &mut question.choices {
-            if choices.len() > 10 {
-                return Err("A question has at most 10 choices.".into());
+        if let Some(choices) = &mut self.choices {
+            if choices.len() > 5 {
+                return Err("A question has at most 5 choices.".into());
             }
             for choice in choices.iter_mut() {
                 *choice = choice.trim().to_owned();
@@ -128,20 +139,45 @@ impl Question {
                 }
             }
         }
-        Ok(question)
+        Ok(self)
+    }
+
+    /// Parses the `ask_user` arguments: either the legacy single-question fields or a `questions`
+    /// array of 1–5 question objects. Every question is parsed and normalized before any of them
+    /// is announced; one invalid question refuses the whole call.
+    pub fn parse_batch(arguments: &str) -> Result<Vec<Self>, String> {
+        let value: Value = serde_json::from_str(arguments)
+            .map_err(|error| format!("Invalid question: {error}"))?;
+        if let Some(questions) = value.get("questions").filter(|value| !value.is_null()) {
+            let array = questions
+                .as_array()
+                .ok_or("The `questions` field must be an array of 1–5 questions.")?;
+            if array.is_empty() || array.len() > QUESTION_CAP as usize {
+                return Err("A question batch has 1–5 questions.".into());
+            }
+            return array
+                .iter()
+                .cloned()
+                .map(Self::from_value)
+                .collect::<Result<Vec<_>, _>>();
+        }
+        Ok(vec![Self::parse(arguments)?])
     }
 
     /// Legacy `questionProblem`: why the question cannot be asked as it stands, or `None`.
     pub fn problem(&self) -> Option<&'static str> {
         match self.kind {
             QuestionKind::Choice => match self.choices.as_deref() {
-                Some(choices) if choices.len() >= 2 => {
+                Some(choices) if (2..=5).contains(&choices.len()) => {
                     let default = self.default.summary_text();
                     if choices.iter().any(|choice| choice == &default) {
                         None
                     } else {
                         Some("the default must be one of the choices")
                     }
+                }
+                Some(choices) if choices.len() > 5 => {
+                    Some("a choice question has at most five choices")
                 }
                 _ => Some("a choice question needs at least two choices"),
             },
@@ -172,10 +208,17 @@ impl Question {
     /// Legacy `checkAnswer`: the answer must fit the kind, and the error names what the kind takes.
     pub fn check_answer(&self, answer: &Answer) -> Result<(), String> {
         let fits = match self.kind {
-            QuestionKind::Choice => matches!(answer, Answer::Text(text) if self
-                .choices
-                .as_deref()
-                .is_some_and(|choices| choices.iter().any(|choice| choice == text))),
+            // A choice accepts one of its options or any non-empty free text of at most 4000
+            // characters (the bound `Answer` deserialization enforces).
+            QuestionKind::Choice => match answer {
+                Answer::Text(text) => {
+                    self.choices
+                        .as_deref()
+                        .is_some_and(|choices| choices.iter().any(|choice| choice == text))
+                        || (!text.trim().is_empty() && text.chars().count() <= 4000)
+                }
+                _ => false,
+            },
             QuestionKind::Yesno => matches!(answer, Answer::Bool(_)),
             QuestionKind::Number => matches!(answer, Answer::Number(_)),
             QuestionKind::Text => matches!(answer, Answer::Text(_)),
@@ -193,7 +236,7 @@ impl Question {
     fn expected(&self) -> String {
         match self.kind {
             QuestionKind::Choice => format!(
-                "one of {}",
+                "one of {}, or free text",
                 self.choices
                     .as_deref()
                     .unwrap_or_default()
@@ -286,6 +329,8 @@ pub struct AnswerPost {
     pub task_id: TaskId,
     pub question_id: String,
     pub answer: AnswerInput,
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 type Pending = HashMap<(TaskId, String), (Question, SyncSender<Settled>)>;
@@ -317,16 +362,41 @@ impl QuestionBroker {
             .map_err(|_| NOT_WAITING.to_owned())
     }
 
-    /// Registers the question, announces it, and waits: the answer, the default once `timeout`
-    /// runs out, or the default with `stopped` when the turn is cancelled.
-    fn wait(
+    /// Registers one pending question before its card is announced, so an answer that arrives at
+    /// once is never lost. A batch registers every question before emitting any of them.
+    fn register(
         &self,
         question: &Question,
         task_id: &TaskId,
         question_id: &str,
+    ) -> Option<mpsc::Receiver<Settled>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut pending = self.pending.lock().ok()?;
+        pending.insert(
+            (task_id.clone(), question_id.to_owned()),
+            (question.clone(), tx),
+        );
+        Some(rx)
+    }
+
+    /// Drops a pending registration after it settled (or when announcing failed). Safe to call
+    /// after `resolve`, which already removed the entry.
+    fn unregister(&self, task_id: &TaskId, question_id: &str) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.remove(&(task_id.clone(), question_id.to_owned()));
+        }
+    }
+
+    /// Waits for one registered question: the answer, the default once `timeout` from `started`
+    /// runs out, or the default with `stopped` when the turn is cancelled. An answer already
+    /// queued keeps its user origin even if cancellation arrives afterwards.
+    fn wait_registered(
+        &self,
+        rx: &mpsc::Receiver<Settled>,
+        question: &Question,
+        started: Instant,
         timeout: Duration,
         cancel: &AtomicBool,
-        announce: &mut dyn FnMut(),
     ) -> Settled {
         let default = Settled {
             answer: question.default.clone(),
@@ -336,32 +406,24 @@ impl QuestionBroker {
             origin: Origin::Stopped,
             ..default.clone()
         };
-        let (tx, rx) = mpsc::sync_channel(1);
-        let key = (task_id.clone(), question_id.to_owned());
-        let Ok(mut pending) = self.pending.lock() else {
-            return stopped;
-        };
-        pending.insert(key.clone(), (question.clone(), tx));
-        drop(pending);
-        announce();
-        let started = Instant::now();
-        let settled = loop {
+        loop {
+            match rx.try_recv() {
+                Ok(settled) => return settled,
+                Err(mpsc::TryRecvError::Disconnected) => return stopped,
+                Err(mpsc::TryRecvError::Empty) => (),
+            }
             if cancel.load(Ordering::Acquire) {
-                break stopped.clone();
+                return stopped;
             }
             match rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(settled) => break settled,
+                Ok(settled) => return settled,
                 Err(mpsc::RecvTimeoutError::Timeout) if started.elapsed() >= timeout => {
-                    break default.clone();
+                    return default;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => (),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break stopped.clone(),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return stopped,
             }
-        };
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.remove(&key);
         }
-        settled
     }
 
 }
@@ -376,8 +438,9 @@ pub(super) fn timeout(settings: &Value) -> Duration {
     Duration::from_secs_f64(minutes * 60.0)
 }
 
-/// Legacy `askUser` (`runner.ts:2191-2249`): validate, apply the cap, announce, wait, and record
-/// both events. `asked` counts this turn's questions, as `live.asked` does.
+/// Legacy `askUser` (`runner.ts:2191-2249`) extended to a batch: validate every question, apply
+/// the turn cap, register and announce all pending questions together, wait for each answer and
+/// record both events per question. `asked` counts this turn's questions, as `live.asked` does.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn ask(
     arguments: &str,
@@ -391,56 +454,133 @@ pub(super) fn ask(
     log: &mut dyn FnMut(&str, String, Value) -> Result<(), String>,
     state: &mut dyn FnMut(TaskState) -> Result<(), String>,
 ) -> Result<Value, String> {
-    let question = Question::parse(arguments)?;
-    if let Some(problem) = question.problem() {
-        return Err(format!("ERROR: {problem}."));
+    let questions = Question::parse_batch(arguments)?;
+    for question in &questions {
+        if let Some(problem) = question.problem() {
+            return Err(format!("ERROR: {problem}."));
+        }
     }
-    // Legacy `askUserTool`: with no channel to the user the default is returned as a timeout.
+    let question_ids: Vec<String> = questions
+        .iter()
+        .map(|_| uuid::Uuid::new_v4().to_string())
+        .collect();
+    let answers_value = |settled: &[Settled]| {
+        let answers: Vec<Value> = question_ids
+            .iter()
+            .zip(settled)
+            .map(|(question_id, settled)| {
+                json!({
+                    "questionId": question_id,
+                    "answer": settled.answer,
+                    "origin": settled.origin,
+                })
+            })
+            .collect();
+        json!({ "answers": answers })
+    };
+    let defaults = |origin: Origin| -> Vec<Settled> {
+        questions
+            .iter()
+            .map(|question| Settled {
+                answer: question.default.clone(),
+                origin,
+            })
+            .collect()
+    };
+    // Legacy `askUserTool`: with no channel to the user the defaults are returned as timeouts.
     let Some(broker) = broker else {
-        return Ok(json!({"answer":question.default,"origin":Origin::Timeout}));
+        return Ok(answers_value(&defaults(Origin::Timeout)));
     };
     if cancel.load(Ordering::Acquire) {
-        return Ok(json!({"answer":question.default,"origin":Origin::Stopped}));
+        return Ok(answers_value(&defaults(Origin::Stopped)));
     }
-    if *asked >= QUESTION_CAP {
-        log(
-            "question.capped",
-            "Question limit reached; used the default".into(),
-            json!({"question":question,"answer":question.default,"origin":Origin::Cap}),
-        )?;
-        return Ok(json!({"answer":question.default,"origin":Origin::Cap}));
+    let remaining = QUESTION_CAP.saturating_sub(*asked) as usize;
+    let active_count = questions.len().min(remaining);
+    let started = Instant::now();
+    let mut receivers: Vec<Option<mpsc::Receiver<Settled>>> = Vec::with_capacity(active_count);
+    for (index, question) in questions.iter().take(active_count).enumerate() {
+        let Some(rx) = broker.register(question, task_id, &question_ids[index]) else {
+            for done in 0..receivers.len() {
+                broker.unregister(task_id, &question_ids[done]);
+            }
+            return Ok(answers_value(&defaults(Origin::Stopped)));
+        };
+        receivers.push(Some(rx));
     }
-    *asked += 1;
-    let question_id = uuid::Uuid::new_v4().to_string();
-    log(
-        "question.asked",
-        question.prompt.chars().take(200).collect(),
-        json!({"questionId":question_id,"question":question,"agent":agent}),
-    )?;
-    state(TaskState::Waiting)?;
-    let request = QuestionRequest {
-        task_id: task_id.clone(),
-        question_id: question_id.clone(),
-        question: question.clone(),
-        agent,
-    };
-    let settled = broker.wait(
-        &question,
-        task_id,
-        &question_id,
-        timeout,
-        cancel,
-        &mut || emit(request.clone()),
-    );
-    log(
-        "question.answered",
-        format!(
-            "{} ({})",
-            settled.answer.summary_text().chars().take(120).collect::<String>(),
-            settled.origin.as_str()
-        ),
-        json!({"questionId":question_id,"answer":settled.answer,"origin":settled.origin}),
-    )?;
-    state(TaskState::Running)?;
-    Ok(json!({"answer":settled.answer,"origin":settled.origin}))
+    *asked = asked.saturating_add(active_count as u32);
+    let mut settled: Vec<Option<Settled>> = vec![None; questions.len()];
+    let announcement = (|| -> Result<(), String> {
+        // Every `question.asked` event is persisted before any card is emitted, so the views
+        // snapshot sees the whole batch and shows one 1/N pager from the first refresh.
+        for index in 0..active_count {
+            let question = &questions[index];
+            log(
+                "question.asked",
+                question.prompt.chars().take(200).collect(),
+                json!({"questionId":question_ids[index],"question":question,"agent":agent}),
+            )?;
+        }
+        for index in active_count..questions.len() {
+            let question = &questions[index];
+            log(
+                "question.capped",
+                "Question limit reached; used the default".into(),
+                json!({"question":question,"answer":question.default,"origin":Origin::Cap}),
+            )?;
+            settled[index] = Some(Settled {
+                answer: question.default.clone(),
+                origin: Origin::Cap,
+            });
+        }
+        if active_count > 0 {
+            state(TaskState::Waiting)?;
+            for index in 0..active_count {
+                let request = QuestionRequest {
+                    task_id: task_id.clone(),
+                    question_id: question_ids[index].clone(),
+                    question: questions[index].clone(),
+                    agent,
+                };
+                emit(request);
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = announcement {
+        for index in 0..active_count {
+            broker.unregister(task_id, &question_ids[index]);
+        }
+        return Err(error);
+    }
+    for index in 0..active_count {
+        let Some(rx) = receivers[index].take() else {
+            continue;
+        };
+        let outcome =
+            broker.wait_registered(&rx, &questions[index], started, timeout, cancel);
+        broker.unregister(task_id, &question_ids[index]);
+        if let Err(error) = log(
+            "question.answered",
+            format!(
+                "{} ({})",
+                outcome.answer.summary_text().chars().take(120).collect::<String>(),
+                outcome.origin.as_str()
+            ),
+            json!({"questionId":question_ids[index],"answer":outcome.answer,"origin":outcome.origin}),
+        ) {
+            for remaining_index in (index + 1)..active_count {
+                broker.unregister(task_id, &question_ids[remaining_index]);
+            }
+            return Err(error);
+        }
+        settled[index] = Some(outcome);
+    }
+    if active_count > 0 {
+        state(TaskState::Running)?;
+    }
+    let settled: Vec<Settled> = settled
+        .into_iter()
+        .map(|outcome| outcome.expect("every question settled"))
+        .collect();
+    Ok(answers_value(&settled))
 }

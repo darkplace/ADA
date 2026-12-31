@@ -409,7 +409,7 @@ export function EmptyState(props: {
   text: string;
   label?: string;
   /** The recovery action the legacy offers, when there is one. */
-  action?: { label: string; icon?: IconName; onPress: () => void; accessibilityLabel?: string };
+  action?: { label: string; icon?: IconName; onPress: () => void; accessibilityLabel?: string; hint?: string };
   /** A longer explanation, shown from the info glyph. */
   help?: string;
 }) {
@@ -428,7 +428,7 @@ export function EmptyState(props: {
         <InfoHint label={props.text} text={props.help} class="mt-0.5" />
       </View>
       {props.action === undefined ? null : (
-        <ActionButton icon={props.action.icon} label={props.action.label} accessibilityLabel={props.action.accessibilityLabel} onPress={props.action.onPress} />
+        <ActionButton icon={props.action.icon} label={props.action.label} accessibilityLabel={props.action.accessibilityLabel} hint={props.action.hint} onPress={props.action.onPress} />
       )}
     </View>
   );

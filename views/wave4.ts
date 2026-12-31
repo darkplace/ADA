@@ -5,6 +5,8 @@ import {
   providerModelsContextsMap,
   providerModelsEffortsMap,
   providerModelsFreeMap,
+  providerModelsMap,
+  providerModelsMaxOutputsMap,
   settings,
   snapshot,
   t,
@@ -45,7 +47,7 @@ export const localActionBusy = signal("");
 export const localActionStatus = signal("");
 export const localActionError = signal<string | null>(null);
 
-export const providerModelsMap = signal<Record<string, string[]>>({});
+export { providerModelsMap };
 export const providerModelsBusy = signal<Record<string, boolean>>({});
 export const providerModelsError = signal<Record<string, string | null>>({});
 const pendingProviderRequests = new Map<string, string>();
@@ -777,6 +779,24 @@ function normalizeModelContexts(raw: unknown): Record<string, number> {
   return out;
 }
 
+function normalizeModelMaxOutputs(raw: unknown): Record<string, number> {
+  const rec = asRec(raw);
+  if (!rec) return {};
+  const out: Record<string, number> = {};
+  for (const [rawModel, value] of Object.entries(rec)) {
+    const model = rawModel.trim();
+    if (model === "") continue;
+    const tokens = typeof value === "number"
+      ? value
+      : (() => {
+          const entry = asRec(value);
+          return entry ? (asNum(entry.maxOutputTokens) ?? asNum(entry.tokens) ?? null) : null;
+        })();
+    if (tokens !== null && Number.isFinite(tokens) && tokens > 0) out[model] = tokens;
+  }
+  return out;
+}
+
 function normalizeToolingTool(raw: unknown): ToolingTool | null {
   const rec = asRec(raw);
   if (!rec) return null;
@@ -934,6 +954,9 @@ export function connectWave4(): void {
         const contexts = { ...providerModelsContextsMap() };
         delete contexts[providerId];
         providerModelsContextsMap.set(contexts);
+        const maxOutputs = { ...providerModelsMaxOutputsMap() };
+        delete maxOutputs[providerId];
+        providerModelsMaxOutputsMap.set(maxOutputs);
       }
       return;
     }
@@ -948,6 +971,10 @@ export function connectWave4(): void {
       providerModelsContextsMap.set({
         ...providerModelsContextsMap(),
         [providerId]: normalizeModelContexts(rec.contexts ?? rec.modelContexts),
+      });
+      providerModelsMaxOutputsMap.set({
+        ...providerModelsMaxOutputsMap(),
+        [providerId]: normalizeModelMaxOutputs(rec.maxOutputs ?? rec.modelMaxOutputs),
       });
       providerModelsError.set({ ...providerModelsError(), [providerId]: null });
     }

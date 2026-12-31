@@ -781,10 +781,81 @@ pub fn zword_recipe_block(env: &PromptEnvironment) -> Option<String> {
     Some(format!("{rules}\n\n{body}"))
 }
 
+/// Shared local Sculta+Blender guidance. Returns `None` unless both tools were detected in this
+/// task's stable runtime snapshot, so callers have nothing to scrub when either is missing.
+/// Every path, version, OS and shell named comes from the detected environment.
+fn game_asset_flow_block(env: &PromptEnvironment, project_label: &str) -> Option<String> {
+    let detection = &env.runtime.game_assets;
+    if !detection.local_ready() {
+        return None;
+    }
+    let sculta_path = detection.sculta.binary_path.as_deref()?;
+    let blender_path = detection.blender.path.as_deref()?;
+    let windows = env.runtime.os.family == crate::runtime_env::OsFamily::Windows;
+    let sep = if windows { "\\" } else { "/" };
+    let workspace = env.workspace.display().to_string();
+    let generated = format!("{workspace}{sep}media{sep}generated{sep}");
+    let sidecars = format!("{workspace}{sep}.ada{sep}media{sep}");
+    let os = env.runtime.os_label.as_str();
+    let shell = env.shell_label();
+    let sculta = match detection.sculta.version.as_deref() {
+        Some(version) => format!("`{sculta_path}` (version {version})"),
+        None => format!("`{sculta_path}` (version unknown)"),
+    };
+    let blender = match detection.blender.version.as_deref() {
+        Some(version) => format!("`{blender_path}` (version {version})"),
+        None => format!("`{blender_path}` (version unknown)"),
+    };
+    let blender_env = match env.shell_kind() {
+        Some(ShellKind::Sh | ShellKind::Bash | ShellKind::Zsh) => {
+            format!("`BLENDER_BIN='{}'`", blender_path.replace('\'', "'\\''"))
+        }
+        Some(ShellKind::Fish) => {
+            format!("`set -gx BLENDER_BIN '{}'`", blender_path.replace('\'', "\\'"))
+        }
+        Some(ShellKind::Pwsh | ShellKind::PowerShell) => {
+            format!("`$env:BLENDER_BIN = '{}'`", blender_path.replace('\'', "''"))
+        }
+        Some(ShellKind::Cmd) => {
+            format!("`set \"BLENDER_BIN={}\"`", blender_path.replace('"', "\"\""))
+        }
+        None => format!("`BLENDER_BIN={blender_path}` in the host environment"),
+    };
+    Some(format!(
+        "Local game assets (detected; OS: {os}; shell: {shell}):\n\
+         - Detected tools: Sculta {sculta}; Blender {blender}.\n\
+         - Use Sculta through the native sandboxed flow: the Sculta panel or the native host commands `sculta.status`, `sculta.start` and `sculta.cancel`. Sculta runs inside the detected OS sandbox; never invoke either executable directly outside that sandbox, and never download or install tools.\n\
+         - Outputs: Sculta generates GLB, PNG and SVG assets into `{project_label}/media/generated/` (detected path: `{generated}`) with provenance sidecars under `{project_label}/.ada/media/` (detected path: `{sidecars}`).\n\
+         - `.blend` export or conversion goes only through Sculta's Blender invocation using the detected Blender at `{blender_path}`; the detected shell can keep that path configured with {blender_env}.\n\
+         - Craft `generateAssets` is a paid/cloud generation path, never local: do not present it as a local alternative to this flow."
+    ))
+}
+
+/// OS- and shell-aware local game-asset guidance; `None` unless both Sculta and Blender are
+/// detected in this task environment.
+pub fn game_asset_block(env: &PromptEnvironment) -> Option<String> {
+    game_asset_flow_block(env, "<project>")
+}
+
+/// Builder variant of the same conditioned guidance; asset paths stay inside the Builder
+/// workspace and no `<project>` path outside it is suggested.
+pub(crate) fn game_asset_workspace_block(env: &PromptEnvironment) -> Option<String> {
+    game_asset_flow_block(env, "<workspace>")
+}
+
 impl PromptEnvironment {
     /// OS-aware zword 0.2.6 recipe; `None` when the verified tool is absent.
     pub fn zword_recipe_block(&self) -> Option<String> {
         zword_recipe_block(self)
+    }
+
+    pub fn game_assets(&self) -> &crate::runtime_env::GameAssetsDetection {
+        &self.runtime.game_assets
+    }
+
+    /// OS- and shell-aware local game-asset guidance; `None` unless both tools are detected.
+    pub fn game_asset_block(&self) -> Option<String> {
+        game_asset_block(self)
     }
 }
 

@@ -15,8 +15,20 @@ export function isDelegationTool(name: string | undefined): boolean {
   return name === "delegate" || name === "delegate_to_specialist";
 }
 
+/** Jev consultations are advisory cards of their own, never folded into a tool run. */
+export function isJevTool(name: string | undefined): boolean {
+  return name === "jev_route" || name === "jev_review";
+}
+
+const timelineCache = new WeakMap<readonly Row[], { shown?: TimelineItem[]; hidden?: TimelineItem[] }>();
+
 export function groupTimeline(rows: readonly Row[], options?: { showReasoning?: boolean }): TimelineItem[] {
   const showReasoning = options?.showReasoning !== false;
+  const cached = timelineCache.get(rows);
+  if (cached !== undefined) {
+    const hit = showReasoning ? cached.shown : cached.hidden;
+    if (hit !== undefined) return hit;
+  }
   const items: TimelineItem[] = [];
   let run: Row[] = [];
   const flush = (): void => {
@@ -27,7 +39,7 @@ export function groupTimeline(rows: readonly Row[], options?: { showReasoning?: 
   };
   for (const row of rows) {
     if (!showReasoning && row.role === "thinking") continue;
-    if (row.tool !== undefined && !isDelegationTool(row.tool.name)) {
+    if (row.tool !== undefined && !isDelegationTool(row.tool.name) && !isJevTool(row.tool.name)) {
       run.push(row);
       continue;
     }
@@ -35,6 +47,10 @@ export function groupTimeline(rows: readonly Row[], options?: { showReasoning?: 
     items.push({ kind: "row", id: row.id, row });
   }
   flush();
+  const slot = cached ?? {};
+  if (showReasoning) slot.shown = items;
+  else slot.hidden = items;
+  timelineCache.set(rows, slot);
   return items;
 }
 

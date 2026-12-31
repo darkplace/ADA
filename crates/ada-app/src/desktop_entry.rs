@@ -1,10 +1,12 @@
 //! Linux AppImage desktop integration.
 //!
 //! An AppImage does not register itself, so ADA placed in `~/Applications` never appeared in the
-//! desktop menu. When the process runs from an AppImage (`APPIMAGE` names an absolute existing
-//! file) on Linux, the user desktop entry `dev.ada.views.desktop` and the hicolor icon are written
-//! or updated so the entry points at the current AppImage path. Ordinary installations (`/usr`,
-//! `~/.local/opt/ada`) never set `APPIMAGE` and are left untouched.
+//! desktop menu. When the process is verified to run from an AppImage on Linux (`APPIMAGE` names
+//! an absolute existing file, `APPDIR` is an absolute existing directory, and the current
+//! executable canonicalizes inside `APPDIR`), the user desktop entry `dev.ada.views.desktop` and
+//! the hicolor icon are written or updated so the entry points at the current AppImage path.
+//! Ordinary installations (`/usr`, `~/.local/opt/ada`) and children of another AppImage inherit a
+//! foreign `APPIMAGE`/`APPDIR` that does not contain their executable and are left untouched.
 //!
 //! Both files are written only when their bytes differ, through a sibling temporary file and a
 //! rename, and made world-readable (`0644`). Failures are returned to the caller; startup logs
@@ -96,17 +98,33 @@ pub fn desktop_entry(appimage: &str, icon: &str) -> String {
     )
 }
 
-/// `APPIMAGE` as an absolute path to an existing regular file; anything else is not an AppImage
-/// launch.
-pub fn appimage_path_with(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+/// `APPIMAGE` as an absolute path to an existing regular file, verified against an `APPDIR`
+/// absolute existing directory that contains `current_exe` after canonicalization. Anything else
+/// is not an AppImage launch of this process: missing, empty, relative or non-matching values and
+/// canonicalization errors fail closed.
+pub fn appimage_path_with(
+    env: impl Fn(&str) -> Option<OsString>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
     let value = env("APPIMAGE").filter(|value| !value.is_empty())?;
-    let path = PathBuf::from(value);
-    (path.is_absolute() && path.is_file()).then_some(path)
+    let appimage = PathBuf::from(value);
+    if !appimage.is_absolute() || !appimage.is_file() {
+        return None;
+    }
+    let appdir_value = env("APPDIR").filter(|value| !value.is_empty())?;
+    let appdir = PathBuf::from(appdir_value);
+    if !appdir.is_absolute() || !appdir.is_dir() {
+        return None;
+    }
+    let exe = current_exe?.canonicalize().ok()?;
+    let appdir = appdir.canonicalize().ok()?;
+    exe.starts_with(&appdir).then_some(appimage)
 }
 
-/// [`appimage_path_with`] against the process environment.
+/// [`appimage_path_with`] against the process environment and current executable.
 pub fn appimage_path() -> Option<PathBuf> {
-    appimage_path_with(|key| std::env::var_os(key))
+    let current_exe = std::env::current_exe().ok();
+    appimage_path_with(|key| std::env::var_os(key), current_exe.as_deref())
 }
 
 /// The user data root: `XDG_DATA_HOME` when set and non-empty, else `~/.local/share`.
@@ -186,10 +204,28 @@ pub fn integrate_at(appimage: &Path, data_root: &Path, icon: &[u8]) -> Result<Re
     })
 }
 
+/// Integration for one environment and current executable; fails without writing anything when
+/// detection rejects the launch.
+#[cfg(target_os = "linux")]
+fn integrate_current_with(
+    env: impl Fn(&str) -> Option<OsString>,
+    current_exe: Option<&Path>,
+    icon: &[u8],
+) -> Result<Report, String> {
+    let appimage = appimage_path_with(&env, current_exe).ok_or_else(|| {
+        "not running from an AppImage (APPIMAGE/APPDIR do not match the running executable)"
+            .to_owned()
+    })?;
+    let data_root = data_root_with(&env).ok_or_else(|| {
+        "cannot resolve the user data directory (set XDG_DATA_HOME or HOME)".to_owned()
+    })?;
+    integrate_at(&appimage, &data_root, icon)
+}
+
 /// Performs the integration for the current process on Linux.
 ///
-/// Outside Linux, or when `APPIMAGE` does not name an absolute existing file, nothing is done and
-/// an explanatory error is returned.
+/// Outside Linux, or when the process is not a verified AppImage launch, nothing is done and an
+/// explanatory error is returned.
 pub fn integrate_current() -> Result<Report, String> {
     #[cfg(not(target_os = "linux"))]
     {
@@ -197,14 +233,12 @@ pub fn integrate_current() -> Result<Report, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let appimage = appimage_path().ok_or_else(|| {
-            "not running from an AppImage (APPIMAGE is unset or does not name an existing file)"
-                .to_owned()
-        })?;
-        let data_root = data_root_with(|key| std::env::var_os(key)).ok_or_else(|| {
-            "cannot resolve the user data directory (set XDG_DATA_HOME or HOME)".to_owned()
-        })?;
-        integrate_at(&appimage, &data_root, APPIMAGE_ICON)
+        let current_exe = std::env::current_exe().ok();
+        integrate_current_with(
+            |key| std::env::var_os(key),
+            current_exe.as_deref(),
+            APPIMAGE_ICON,
+        )
     }
 }
 

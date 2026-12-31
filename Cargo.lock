@@ -90,21 +90,21 @@ dependencies = [
 
 [[package]]
 name = "ada"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ada-app",
 ]
 
 [[package]]
 name = "ada-agent"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ada-domain",
 ]
 
 [[package]]
 name = "ada-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ada-domain",
  "ada-llm",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "ada-domain"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "ada-game"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "bevy",
  "serde",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "ada-llm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ada-domain",
  "log",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "ada-render"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "cc",
  "pkg-config",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "ada-store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "ada-domain",
  "keyring",

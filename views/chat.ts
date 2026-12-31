@@ -8,6 +8,8 @@ export interface Draft {
   assistant: string;
   /** The announced id of the reply being drafted, kept across `ada.chat.done` until it settles. */
   replyId?: string;
+  /** Arrival order of the first text chunk of the current step, so text keeps its natural place among live reasoning/tools. */
+  assistantSeq?: number;
 }
 
 export interface Row {
@@ -157,6 +159,8 @@ const liveReasoning = signal<Record<string, LiveReasoningRow[]>>({});
 const activities = signal<Record<string, ChatActivity>>({});
 /** Terminal outcome announced for the last turn of each task (`ada.chat.done`). */
 const turnOutcomes = signal<Record<string, { turnId: string; outcome: TurnOutcome }>>({});
+/** Tasks whose last turn reached a terminal state, so late stream events cannot re-arm running. Cleared when a new turn starts. */
+const terminalTurns = signal<Record<string, boolean>>({});
 /** Per-task metadata of the turn in flight: its turn id and the current step key. */
 const turnMeta = new Map<string, LiveTurnMeta>();
 const liveSeq = new Map<string, number>();
@@ -313,7 +317,29 @@ export const currentProject = computed(() => {
 });
 
 export function isTurning(id: string): boolean {
+  if (terminalTurns()[id] === true) return false;
   return turning()[id] === true || snapshot().tasks.find((task) => task.id === id)?.state === "running";
+}
+
+function markTerminal(id: string): void {
+  if (terminalTurns()[id] === true) return;
+  terminalTurns.set({ ...terminalTurns(), [id]: true });
+}
+
+function clearTerminal(id: string): void {
+  if (terminalTurns()[id] === undefined) return;
+  const next = { ...terminalTurns() };
+  delete next[id];
+  terminalTurns.set(next);
+}
+
+/** A late stream event after the task's terminal outcome must not start or re-arm its turn. */
+function lateAfterTerminal(id: string, turnId = ""): boolean {
+  if (terminalTurns()[id] === true) return true;
+  const live = turnOutcomes()[id];
+  if (live === undefined) return false;
+  if (turnId !== "" && live.turnId !== "" && turnId !== live.turnId) return false;
+  return true;
 }
 
 const finiteNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -415,11 +441,13 @@ function outcomeFromSnapshot(id: string): TurnOutcome | null {
   return null;
 }
 
-/** The terminal outcome of the task's last turn: live from `ada.chat.done`, else the snapshot's. */
+/** The terminal outcome of the task's last turn: live from `ada.chat.done`, else the snapshot's once the task is not running. */
 export function taskOutcome(id: string): TurnOutcome | null {
   if (id === "") return null;
   const live = turnOutcomes()[id];
   if (live !== undefined) return live.outcome;
+  const task = snapshot().tasks.find((row) => row.id === id);
+  if (task?.state === "running") return null;
   return outcomeFromSnapshot(id);
 }
 
@@ -586,9 +614,11 @@ function applyStreamText(): void {
       if (chunk === "") continue;
       const base = next[taskId] ?? current[taskId] ?? { user: "", assistant: "" };
       const announced = replyStarted()[taskId];
+      const seq = base.assistant === "" && base.assistantSeq === undefined ? nextSeq(taskId) : base.assistantSeq;
       next[taskId] = {
         ...base,
         assistant: base.assistant + chunk,
+        ...(seq !== undefined ? { assistantSeq: seq } : {}),
         ...(base.replyId === undefined && announced !== undefined ? { replyId: announced } : {}),
       };
       changed = true;
@@ -1053,7 +1083,8 @@ export const conversation = computed((): Row[] => {
       );
     }
   }
-  // Live reasoning and tool cards in arrival order; a card whose result is stored is merged above.
+  // Live reasoning, tool cards and the streaming reply in natural arrival order; a card whose
+  // result is stored is merged above, and the draft text keeps the sequence of its first chunk.
   const liveItems: { seq: number; row: Row }[] = [];
   for (const entry of liveEntries) {
     if (entry.text.trim() === "" || storedReasoningBodies.has(entry.text)) continue;
@@ -1096,8 +1127,6 @@ export const conversation = computed((): Row[] => {
       ),
     });
   }
-  liveItems.sort((left, right) => left.seq - right.seq);
-  for (const item of liveItems) rows.push(item.row);
   if (draft !== undefined && draft.assistant !== "") {
     const last = rows.at(-1);
     const announced = draft.replyId ?? replyStarted()[id] ?? null;
@@ -1107,8 +1136,9 @@ export const conversation = computed((): Row[] => {
       const turn = turnMeta.get(id);
       const draftId = announced ?? (turn !== undefined && turn.turnId !== "" ? `draft-assistant:${turn.turnId}` : `draft-assistant:${id}`);
       const assistant = draft.assistant;
-      rows.push(
-        cachedRow(
+      liveItems.push({
+        seq: draft.assistantSeq ?? Number.MAX_SAFE_INTEGER,
+        row: cachedRow(
           `draft-assistant:${draftId}`,
           rowSignature([draftId, id, assistant]),
           () => ({
@@ -1122,9 +1152,11 @@ export const conversation = computed((): Row[] => {
             draft: true,
           }),
         ),
-      );
+      });
     }
   }
+  liveItems.sort((left, right) => left.seq - right.seq);
+  for (const item of liveItems) rows.push(item.row);
   if (
     lastConversationTask === id &&
     lastConversationRows.length === rows.length &&
@@ -1175,6 +1207,7 @@ export function sendChat(taskId: string, text: string, display?: string): void {
       assistant: priorAssistant,
       attachments: held,
       ...(alreadyTurning && priorDraft?.replyId !== undefined ? { replyId: priorDraft.replyId } : {}),
+      ...(alreadyTurning && priorDraft?.assistantSeq !== undefined ? { assistantSeq: priorDraft.assistantSeq } : {}),
     },
   });
   if (!alreadyTurning) {
@@ -1194,6 +1227,7 @@ export function sendChat(taskId: string, text: string, display?: string): void {
     setApproval(taskId, null);
     setRefusal(taskId, null);
   }
+  clearTerminal(taskId);
   turning.set({ ...turning(), [taskId]: true });
   doneAt.set({ ...doneAt(), [taskId]: null });
   const requestId = newRequestId("chat-send");
@@ -1254,6 +1288,7 @@ export function continueTurn(taskId: string): void {
   clearLiveQuestions(taskId);
   setApproval(taskId, null);
   setRefusal(taskId, null);
+  clearTerminal(taskId);
   turning.set({ ...turning(), [taskId]: true });
   doneAt.set({ ...doneAt(), [taskId]: null });
   const requestId = newRequestId("chat-continue");
@@ -2071,61 +2106,98 @@ function settleDrafts(): void {
   const open = snapshot().openTask;
   const nextDrafts = { ...drafts() };
   const nextTurning = { ...turning() };
+  const nextTerminal = { ...terminalTurns() };
   let draftsChanged = false;
   let turningChanged = false;
+  let terminalChanged = false;
   const ids = new Set<string>([
     ...Object.keys(nextDrafts),
     ...Object.keys(nextTurning),
     ...Object.keys(liveTools()),
     ...Object.keys(liveReasoning()),
+    ...Object.keys(activities()),
     ...Object.keys(pendingSends),
   ]);
   for (const id of ids) {
     const task = snapshot().tasks.find((row) => row.id === id);
-    const mark = doneAt()[id];
-    const caughtUp = typeof mark === "number" && revision > mark;
     // A task with a queued send is never judged a failed save from the previous turn's revision.
     if (pendingQueue(id).length > 0) continue;
     reconcileMatchedReasoning(id);
-    if (nextTurning[id] === true && caughtUp && (task === undefined || task.state !== "running")) {
-      nextTurning[id] = false;
-      turningChanged = true;
-      setLive(id, []);
-      settleLiveReasoning(id, true);
-      setActivity(id, null);
-    }
-    if (nextTurning[id] !== true && (task === undefined || task.state !== "running")) {
-      if ((liveTools()[id] ?? []).length > 0) setLive(id, []);
-      if ((liveReasoning()[id] ?? []).length > 0) {
-        settleLiveReasoning(id, true);
-      }
-      if (activities()[id] !== undefined) setActivity(id, null);
-    }
-    const draft = nextDrafts[id];
-    // An empty-user draft never lingers once its turn is no longer running.
-    if (draft !== undefined && draft.user === "" && nextTurning[id] !== true) {
-      delete nextDrafts[id];
-      draftsChanged = true;
-      continue;
-    }
-    if (nextTurning[id] === true) continue;
-    if (draft === undefined) continue;
+    const notRunning = task === undefined || task.state !== "running";
+    if (!notRunning) continue;
+    const mark = doneAt()[id];
+    const caughtUp = typeof mark === "number" && revision > mark;
     const messages = open?.id === id ? open.messages : (transcripts()[id] ?? []);
-    const announced = draft.replyId ?? replyStarted()[id] ?? null;
-    const userSaved = messages.some((message) => message.role === "user" && message.body === draft.user && sameAttachments(message.attachments, draft.attachments));
+    const draft = nextDrafts[id];
+    const announced = draft?.replyId ?? replyStarted()[id] ?? null;
+    const userSaved =
+      draft === undefined ||
+      draft.user === "" ||
+      messages.some(
+        (message) =>
+          message.role === "user" &&
+          message.body === draft.user &&
+          sameAttachments(message.attachments, draft.attachments),
+      );
     const assistantSaved =
+      draft === undefined ||
       draft.assistant === "" ||
       messages.some(
         (message) =>
           message.role === "assistant" &&
           (message.body === draft.assistant || (announced !== null && message.id === announced)),
       );
-    if (!userSaved && draft.user !== "" && open?.id === id && caughtUp) {
+    const announcedStored =
+      announced === null ||
+      messages.some(
+        (message) =>
+          message.role === "assistant" &&
+          (message.id === announced || (draft !== undefined && draft.assistant !== "" && message.body === draft.assistant)),
+      );
+    const bodyStored =
+      draft !== undefined &&
+      draft.assistant !== "" &&
+      messages.some((message) => message.role === "assistant" && message.body === draft.assistant);
+    const storedReplyExists = messages.some((message) => message.role === "assistant" && message.body.trim() !== "");
+    const replyPersisted =
+      announced !== null ? announcedStored : bodyStored || (storedReplyExists && userSaved);
+    const outcomeSnap = outcomeFromSnapshot(id);
+    // A terminal snapshot with the reply or outcome already persisted settles the turn even when
+    // `ada.chat.done` raced with the snapshot or was lost.
+    const terminalEvidence =
+      caughtUp || replyPersisted || (outcomeSnap !== null && userSaved && (announced === null || announcedStored));
+    if (terminalEvidence) {
+      if (nextTurning[id] === true) {
+        nextTurning[id] = false;
+        turningChanged = true;
+      }
+      if ((liveTools()[id] ?? []).length > 0) setLive(id, []);
+      if ((liveReasoning()[id] ?? []).length > 0) settleLiveReasoning(id, true);
+      if (activities()[id] !== undefined) setActivity(id, null);
+      if (nextTerminal[id] !== true) {
+        nextTerminal[id] = true;
+        terminalChanged = true;
+      }
+    } else if (nextTurning[id] !== true) {
+      if ((liveTools()[id] ?? []).length > 0) setLive(id, []);
+      if ((liveReasoning()[id] ?? []).length > 0) settleLiveReasoning(id, true);
+      if (activities()[id] !== undefined) setActivity(id, null);
+    }
+    if (nextTurning[id] === true) continue;
+    if (draft === undefined) continue;
+    // An empty-user draft never lingers once its turn is no longer running.
+    if (draft.user === "") {
+      delete nextDrafts[id];
+      draftsChanged = true;
+      continue;
+    }
+    const draftTerminal = terminalEvidence || caughtUp;
+    if (!userSaved && open?.id === id && draftTerminal) {
       seedComposerOnce(id, draft.user, draft.attachments ?? []);
       delete nextDrafts[id];
       draftsChanged = true;
       setLive(id, []);
-    } else if (userSaved && assistantSaved && caughtUp) {
+    } else if (userSaved && assistantSaved && draftTerminal) {
       delete nextDrafts[id];
       draftsChanged = true;
       setLive(id, []);
@@ -2133,6 +2205,7 @@ function settleDrafts(): void {
   }
   if (draftsChanged) drafts.set(nextDrafts);
   if (turningChanged) turning.set(nextTurning);
+  if (terminalChanged) terminalTurns.set(nextTerminal);
 }
 
 /** Host events for one task's stream, and the keys the task screen adds. Call once from the root. */
@@ -2207,6 +2280,7 @@ export function connectChat(): void {
     if (startedRequestId === "") takeOldestPendingSend(taskId);
     else takePendingByRequestId(taskId, startedRequestId);
     pendingContinues.delete(taskId);
+    clearTerminal(taskId);
     if (messageId !== "") replyStarted.set({ ...replyStarted(), [taskId]: messageId });
     else {
       const left = { ...replyStarted() };
@@ -2232,14 +2306,10 @@ export function connectChat(): void {
         delete nextDrafts[taskId];
         drafts.set(nextDrafts);
       } else {
-        drafts.set({
-          ...drafts(),
-          [taskId]: {
-            ...current,
-            assistant: "",
-            ...(messageId !== "" ? { replyId: messageId } : {}),
-          },
-        });
+        const nextDraft: Draft = { ...current, assistant: "" };
+        delete nextDraft.assistantSeq;
+        if (messageId !== "") nextDraft.replyId = messageId;
+        drafts.set({ ...drafts(), [taskId]: nextDraft });
       }
     }
     setLive(taskId, []);
@@ -2286,6 +2356,8 @@ export function connectChat(): void {
   host.on<{ taskId?: unknown; turnId?: unknown; stepId?: unknown }>("ada.chat.step", (data) => {
     if (typeof data?.taskId !== "string" || data.taskId === "") return;
     const taskId = data.taskId;
+    const stepTurnId = typeof data.turnId === "string" ? data.turnId : "";
+    if (lateAfterTerminal(taskId, stepTurnId)) return;
     // A step closes the current text batch before its draft resets or its reasoning row renames.
     flushStreamText();
     const current = drafts()[taskId];
@@ -2295,7 +2367,9 @@ export function connectChat(): void {
         delete nextDrafts[taskId];
         drafts.set(nextDrafts);
       } else if (current.assistant !== "") {
-        drafts.set({ ...drafts(), [taskId]: { ...current, assistant: "" } });
+        const nextDraft: Draft = { ...current, assistant: "" };
+        delete nextDraft.assistantSeq;
+        drafts.set({ ...drafts(), [taskId]: nextDraft });
       }
     }
     const meta = turnMeta.get(taskId) ?? {
@@ -2328,6 +2402,7 @@ export function connectChat(): void {
   });
   host.on<{ taskId?: unknown; text?: unknown }>("ada.chat.delta", (data) => {
     if (typeof data?.taskId !== "string" || typeof data.text !== "string" || data.text === "") return;
+    if (lateAfterTerminal(data.taskId)) return;
     pendingAssistant.set(data.taskId, (pendingAssistant.get(data.taskId) ?? "") + data.text);
     scheduleStreamFlush();
     if (turning()[data.taskId] !== true) turning.set({ ...turning(), [data.taskId]: true });
@@ -2336,6 +2411,7 @@ export function connectChat(): void {
     if (typeof data?.taskId !== "string" || data.taskId === "") return;
     if (typeof data.text !== "string" || data.text === "") return;
     const taskId = data.taskId;
+    if (lateAfterTerminal(taskId, typeof data.turnId === "string" ? data.turnId : "")) return;
     const meta = turnMeta.get(taskId) ?? {
       turnId: typeof data.turnId === "string" && data.turnId !== "" ? data.turnId : "turn",
       step: 0,
@@ -2382,6 +2458,7 @@ export function connectChat(): void {
     "ada.chat.activity",
     (data) => {
       if (typeof data?.taskId !== "string" || data.taskId === "") return;
+      if (lateAfterTerminal(data.taskId, typeof data.turnId === "string" ? data.turnId : "")) return;
       const phase = ACTIVITY_PHASES.find((known) => known === data.phase);
       if (phase === undefined) return;
       const toolCallId =
@@ -2437,7 +2514,10 @@ export function connectChat(): void {
     settleLiveReasoning(data.taskId, true);
     if ((liveTools()[data.taskId] ?? []).length > 0) setLive(data.taskId, []);
     // A queued follow-up keeps the turn in flight: its draft is not a failed save.
-    turning.set({ ...turning(), [data.taskId]: pendingQueue(data.taskId).length > 0 });
+    const queued = pendingQueue(data.taskId).length > 0;
+    if (queued) clearTerminal(data.taskId);
+    else markTerminal(data.taskId);
+    turning.set({ ...turning(), [data.taskId]: queued });
     pendingContinues.delete(data.taskId);
     setApproval(data.taskId, null);
     setRefusal(data.taskId, null);
@@ -2455,6 +2535,7 @@ export function connectChat(): void {
     "ada.chat.tool",
     (data) => {
       if (typeof data?.taskId !== "string" || data.taskId === "") return;
+      if (lateAfterTerminal(data.taskId)) return;
       const callId =
         typeof data.callId === "string" && data.callId !== ""
           ? data.callId
@@ -2732,6 +2813,7 @@ export function connectChat(): void {
     replyStarted.set(startedLeft);
     turnMeta.delete(id);
     pendingContinues.delete(id);
+    markTerminal(id);
     turning.set({ ...turning(), [id]: false });
     doneAt.set({ ...doneAt(), [id]: snapshot().revision });
     setApproval(id, null);

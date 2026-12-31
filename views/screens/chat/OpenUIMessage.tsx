@@ -1,4 +1,4 @@
-import { computed, effect, Text, View } from "nsh";
+import { Clipboard, computed, effect, Scroll, Text, View } from "nsh";
 import { Button, Input, NumberInput, Progress, Select, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, TextView } from "nsh/base";
 import { isTurning, sendChat } from "../../chat";
 import { GLYPH_SIZE, Glyph } from "../../glyph";
@@ -23,7 +23,7 @@ import {
   type OpenUIViewNode,
   type OpenUITone,
 } from "./openui";
-import { DISABLED, FOCUS, round } from "../../ui/kit";
+import { DISABLED, FOCUS, IconButton, round } from "../../ui/kit";
 
 /*
   The native blocks an OpenUI program turns into. Every piece is the app's: the same cards, badges,
@@ -108,6 +108,34 @@ function TableBlock(props: { columns: string[]; rows: string[][] }) {
           ))}
         </TableBody>
       </Table>
+    </View>
+  );
+}
+
+/** An unrenderable program as a bounded monospace block, never a wall of prose in the timeline. */
+function FallbackProgram(props: { text: string }) {
+  const program = openUIProgram(props.text);
+  return (
+    <View
+      class={`min-w-0 w-full gap-1.5 border border-border bg-muted/40 px-3 py-2 ${round("card")}`}
+      accessibilityLabel="openui-fallback"
+    >
+      <View class="flex-row items-center justify-end gap-2">
+        <IconButton
+          icon="Copy"
+          label="copy-openui"
+          hint={t("notes.copy")}
+          size={GLYPH_SIZE.badge}
+          onPress={() => {
+            void Clipboard.writeText(program).catch(() => {});
+          }}
+        />
+      </View>
+      <Scroll bounces={false} class="max-h-64 min-h-0 w-full shrink-0 overflow-hidden" contentClass="min-w-0">
+        <View selectable class="min-w-0 w-full">
+          <Text class="min-w-0 w-full font-mono text-xs leading-relaxed text-foreground">{program}</Text>
+        </View>
+      </Scroll>
     </View>
   );
 }
@@ -352,7 +380,7 @@ export function OpenUIMessage(props: { text: string; taskId: string; messageId: 
   return (
     <>
       {node() === null ? (
-        <TextView markdown={openUIProgram(props.text)} selectable class="text-sm text-foreground" />
+        <FallbackProgram text={props.text} />
       ) : (
         <View class="gap-2" accessibilityLabel="openui-message">
           <NodeView node={node() as OpenUIViewNode} env={env} />

@@ -1,6 +1,6 @@
 import { effect, signal, Text, token, View, type Signal } from "nsh";
 import { Button, Collapsible, Progress } from "nsh/base";
-import { activeTool, canContinue, continueTurn, currentTask, isTurning, liveTurnOutcome, pendingApproval, pendingRefusal, questionItems, taskActivity, taskTurnContext, type ChatActivity } from "../../chat";
+import { activeTool, canContinue, continueTurn, currentTask, isTurning, pendingApproval, pendingRefusal, questionItems, taskActivity, taskOutcome, taskTurnContext, type ChatActivity } from "../../chat";
 import { GLYPH_SIZE, Glyph, stateMark, type GlyphTone } from "../../glyph";
 import type { IconName } from "../../icons";
 import { planFor, type PlanProgress } from "../../plan-progress";
@@ -8,9 +8,16 @@ import { fmtUsd } from "../../format";
 import { t } from "../../store";
 import { clip, DISABLED, fill, FOCUS, HintBox, round, Tip } from "../../ui/kit";
 
-/** The state a person sees: a task with a turn in flight is running even before the row says so. */
-export const shownState = (): string =>
-  currentTask() !== null && isTurning(currentTask()?.id ?? "") ? "running" : (currentTask()?.state ?? "");
+/** The state a person sees: a task with a turn in flight is running even before the row says so; a terminal outcome wins over a stale running snapshot row. */
+export const shownState = (): string => {
+  const task = currentTask();
+  if (task === null) return "";
+  const outcome = taskOutcome(task.id);
+  if (task.state === "running" && outcome !== null) {
+    return outcome === "completed" ? "done" : outcome;
+  }
+  return isTurning(task.id) ? "running" : task.state;
+};
 
 export function stateText(state: string): string {
   const key = `state.${state === "awaiting-user" ? "awaiting" : state}`;
@@ -377,7 +384,6 @@ export function TurnStatus() {
     questionItems(id()).some((item) => item.answered === undefined);
   const tool = () => activeTool(id());
   const activity = () => taskActivity(id());
-  const liveOutcome = () => liveTurnOutcome(id());
   const context = () => taskTurnContext(id());
   const progress = () => planFor(id());
   const canResume = () => id() !== "" && !turning() && canContinue(state());
@@ -389,7 +395,7 @@ export function TurnStatus() {
     }
     return t(`chat.activity.${current.phase}`);
   };
-  const running = (): boolean => activity() !== null || ((tool() !== null || turning()) && liveOutcome() === null);
+  const running = (): boolean => taskOutcome(id()) === null && (activity() !== null || tool() !== null || turning());
 
   const contextTokens = () => context()?.contextTokens ?? context()?.tokensIn ?? 0;
   const cachedTokens = () => context()?.cacheTokens ?? 0;

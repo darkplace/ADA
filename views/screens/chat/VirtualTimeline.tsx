@@ -56,7 +56,11 @@ export function VirtualTimeline<T extends { id: string }>(props: {
         footer={props.footer === undefined ? undefined : () => <View>{props.footer?.()}</View>}
         empty={props.empty === undefined ? undefined : () => <View>{props.empty?.()}</View>}
       >
-        {(item) => <View class="pb-3">{props.render(item)}</View>}
+        {(item) => (
+          <View class="min-w-0 w-full pb-3">
+            {props.render(item)}
+          </View>
+        )}
       </List>
       {showJump() ? (
         <View class="absolute bottom-3 end-6">

@@ -399,9 +399,70 @@ class Reader {
   }
 }
 
+const CLOSER_OPEN: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
+
+/**
+ * Drops a closing delimiter that matches no opener still on the stack. The model's common typo
+ * leaves an extra `]` after a completed array (`Stack([Card(...)]])`); every component,
+ * argument and tone is still validated strictly by the parser and builder afterwards.
+ */
+function stripStrayClosers(source: string): string {
+  const out: string[] = [];
+  const open: string[] = [];
+  let at = 0;
+  while (at < source.length) {
+    const ch = source[at] as string;
+    if (ch === '"') {
+      out.push(ch);
+      at += 1;
+      while (at < source.length) {
+        const c = source[at] as string;
+        out.push(c);
+        at += 1;
+        if (c === "\\") {
+          if (at < source.length) {
+            out.push(source[at] as string);
+            at += 1;
+          }
+          continue;
+        }
+        if (c === '"') break;
+      }
+      continue;
+    }
+    if (ch === "/" && source[at + 1] === "/") {
+      const end = source.indexOf("\n", at);
+      const stop = end < 0 ? source.length : end + 1;
+      out.push(source.slice(at, stop));
+      at = stop;
+      continue;
+    }
+    if (ch === "/" && source[at + 1] === "*") {
+      const end = source.indexOf("*/", at + 2);
+      const stop = end < 0 ? source.length : end + 2;
+      out.push(source.slice(at, stop));
+      at = stop;
+      continue;
+    }
+    const closer = CLOSER_OPEN[ch];
+    if (closer !== undefined) {
+      if (open[open.length - 1] === closer) {
+        open.pop();
+        out.push(ch);
+      }
+      at += 1;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") open.push(ch);
+    out.push(ch);
+    at += 1;
+  }
+  return out.join("");
+}
+
 /** The statements of a program. Throws `OpenUIError` on anything it does not read. */
 function parseOpenUI(source: string): Map<string, Value> {
-  const statements = new Reader(source).program();
+  const statements = new Reader(stripStrayClosers(source)).program();
   if (!statements.has("root")) throw new OpenUIError("missing root");
   return statements;
 }

@@ -1,4 +1,4 @@
-import { Clipboard, Scroll, Text, token, View, signal } from "nsh";
+import { Clipboard, Scroll, Text, View, cleanup, token, signal, type JSX, type ScrollRef } from "nsh";
 import { Button, TextView, type TextViewCodeBlock } from "nsh/base";
 import { answerRefusal, eventsFor, pendingRefusal, scrollTranscriptBy, type Row, type ToolStatus } from "../../chat";
 import { fmtBytes, fmtDate } from "../../format";
@@ -8,11 +8,11 @@ import { Badge } from "../../ui/surfaces";
 import { DelegationCard, delegationsOf, isAppliedPatch, isDelegation, type Delegation } from "../panels/Delegations";
 import { OpenUIMessage } from "./OpenUIMessage";
 import { isOpenUI } from "./openui";
-import { isDelegationTool, isJevTool, lastToolName, runIsCurrent, runIsLive, type TimelineItem } from "./timeline";
+import { foldActivityRows, isDelegationTool, isJevTool, lastToolName, runIsCurrent, runIsLive, type ActivityItem, type RowTimelineItem, type TimelineItem } from "./timeline";
 import { JevAdviceView } from "./JevAdvice";
 import { ActionButton, clip, DISABLED, FOCUS, HintBox, IconButton, round, Tip } from "../../ui/kit";
 
-/** What is unfolded, by row or run id: a long user message, a tool output, a folded run of tool calls. */
+/** What is unfolded, by row, run or group id: a long user message, a tool output, a folded run of tool calls. */
 export const expanded = signal<Record<string, boolean>>({});
 
 /** A stored choice: present even when `false`, so an explicit collapse beats a live default. */
@@ -32,13 +32,31 @@ const rowChoice = (row: Row): boolean | undefined => {
   }
   return undefined;
 };
-/** Reasoning is collapsed unless the user opened it: streaming never auto-opens the body. */
-const isReasoningOpen = (row: Row): boolean => rowChoice(row) === true;
-const toggleReasoning = (row: Row): void => {
-  const next = !isReasoningOpen(row);
-  const state = { ...expanded(), [row.id]: next };
-  for (const id of row.aliasIds ?? []) state[id] = next;
+const setChoice = (ids: readonly string[], next: boolean): void => {
+  const state = { ...expanded() };
+  for (const id of ids) state[id] = next;
   expanded.set(state);
+};
+const rowIds = (row: Row): string[] => [row.id, ...(row.aliasIds ?? [])];
+const toggleRow = (row: Row, open: boolean): void => setChoice(rowIds(row), !open);
+/** Reasoning streams open by default while live; a user toggle always wins (and survives aliases). */
+const isReasoningOpen = (row: Row): boolean => rowChoice(row) ?? row.draft === true;
+const toggleReasoning = (row: Row): void => toggleRow(row, isReasoningOpen(row));
+
+const activityKey = (id: string): string => `activity:${id}`;
+/** A group's collapse choice, by its id or any earlier live id of the rows it groups. */
+const groupChoice = (item: ActivityItem): boolean | undefined => {
+  const direct = chosen(item.id);
+  if (direct !== undefined) return direct;
+  for (const alias of item.aliases) {
+    const prefixed = chosen(activityKey(alias));
+    if (prefixed !== undefined) return prefixed;
+  }
+  return undefined;
+};
+const toggleActivity = (item: ActivityItem): void => {
+  const next = !(groupChoice(item) ?? true);
+  setChoice([item.id, ...item.aliases.map(activityKey)], next);
 };
 
 /** A user message longer than this folds, when the setting asks for it. */
@@ -84,41 +102,44 @@ function ToolCardRow(props: { row: () => Row }) {
   );
 }
 
-/** One tool call: a compact one-line row; its stored output opens on demand in a toggle. */
+/** One tool call: a compact one-line row; its detail or stored output opens on demand in a capped scroll. */
 export function ToolCardView(props: { row: () => Row }) {
+  const row = (): Row => props.row();
   const card = () => props.row().tool;
   const stored = (): boolean => !props.row().draft;
-  const open = (): boolean => isOpen(props.row().id);
+  const open = (): boolean => rowChoice(props.row()) ?? false;
+  const detail = (): string => {
+    if (stored()) return props.row().body === "" ? t("builder.noActivity") : props.row().body;
+    const summary = card()?.summary ?? "";
+    return summary === "" ? t("builder.noActivity") : summary;
+  };
   const rowClass = `min-w-0 max-w-full w-fit flex-row items-center gap-1.5 self-start border border-border bg-card px-2 py-1 ${round("control")}`;
   return (
-    <View class="min-w-0 max-w-full gap-1 self-start" accessibilityLabel={`tool-card ${card()?.callId ?? props.row().id}`}>
-      {stored() ? (
-        <Tip
-          tip={<HintBox text={open() ? t("chat.showLess") : t("chat.showMore")} align="start" />}
-          class="min-w-0 max-w-full w-fit self-start"
+    <View class="min-w-0 max-w-full gap-1 self-start" accessibilityLabel={`tool-card ${card()?.callId ?? row().id}`}>
+      <Tip
+        tip={<HintBox text={open() ? t("chat.showLess") : t("chat.showMore")} align="start" />}
+        class="min-w-0 max-w-full w-fit self-start"
+      >
+        <Button
+          accessibilityLabel={`tool-output-toggle ${row().id}`}
+          expanded={open()}
+          onPress={() => toggleRow(row(), open())}
+          class={`${rowClass} hover:bg-accent active:bg-accent/80 ${FOCUS} ${DISABLED}`}
         >
-          <Button
-            accessibilityLabel={`tool-output-toggle ${props.row().id}`}
-            expanded={open()}
-            onPress={() => toggle(props.row().id)}
-            class={`${rowClass} hover:bg-accent active:bg-accent/80 ${FOCUS} ${DISABLED}`}
-          >
-            <ToolCardRow row={props.row} />
-            <Glyph name={open() ? "ChevronDown" : "ChevronRight"} size={GLYPH_SIZE.badge} color="muted-foreground" />
-          </Button>
-        </Tip>
-      ) : (
-        <View class={rowClass}>
           <ToolCardRow row={props.row} />
-        </View>
-      )}
-      {stored() && open() ? (
-        <View
-          class={`min-w-0 w-full border border-border bg-background px-2 py-1 ${round("control")}`}
-          accessibilityLabel={`tool-output ${props.row().id}`}
-        >
-          <Text class="text-xs text-foreground">{props.row().body === "" ? t("builder.noActivity") : props.row().body}</Text>
-        </View>
+          <Glyph name={open() ? "ChevronDown" : "ChevronRight"} size={GLYPH_SIZE.badge} color="muted-foreground" />
+        </Button>
+      </Tip>
+      {open() ? (
+        <CappedScroll
+          id={() => `tool-output:${row().id}`}
+          label={() => `tool-output ${row().id}`}
+          scrollLabel={() => `tool-output-scroll ${row().id}`}
+          outerClass={`min-w-0 w-full border border-border bg-background ${round("control")}`}
+          scrollClass="max-h-64 w-full"
+          contentClass="min-w-0 gap-1 p-2"
+          content={() => <Text class="text-xs text-foreground">{detail()}</Text>}
+        />
       ) : null}
     </View>
   );
@@ -133,14 +154,18 @@ export const toolRunLastClass = "min-w-0 max-w-full shrink line-clamp-1 text-xs 
 export function ToolRunView(props: { id: () => string; rows: () => Row[] }) {
   const live = () => runIsLive(props.rows());
   const current = () => runIsCurrent(props.rows());
-  const open = () => current() || isOpen(props.id());
+  // The live run auto-opens while it is current unless the user explicitly collapsed it.
+  const open = () => groupChoiceFor(props.id()) ?? current();
+  const toggleRun = (): void => {
+    const next = !open();
+    expanded.set({ ...expanded(), [props.id()]: next });
+  };
   return (
     <View class="min-w-0 max-w-full gap-1 self-start" accessibilityLabel={`tool-run ${props.id()}`}>
       <Button
         accessibilityLabel={`tool-run-toggle ${props.id()}`}
-        disabled={current()}
         expanded={open()}
-        onPress={() => toggle(props.id())}
+        onPress={toggleRun}
         class={`${toolRunToggleClass} ${round("control")} ${FOCUS} ${DISABLED}`}
       >
         <Glyph name={open() ? "ChevronDown" : "ChevronRight"} size={GLYPH_SIZE.badge} color="muted-foreground" />
@@ -152,9 +177,19 @@ export function ToolRunView(props: { id: () => string; rows: () => Row[] }) {
         {live() ? <Badge text={t("trace.running")} tone="primary" icon="Loader2" /> : null}
       </Button>
       {open() ? (
-        <Each of={props.rows()} key={(row) => row.id}>
-          {(row) => <ToolCardView row={row} />}
-        </Each>
+        <CappedScroll
+          id={() => `${props.id()}:body`}
+          label={() => `tool-run-body ${props.id()}`}
+          scrollLabel={() => `tool-run-scroll ${props.id()}`}
+          outerClass="min-w-0 w-full"
+          scrollClass="max-h-80 w-full"
+          contentClass="min-w-0 gap-1"
+          content={() => (
+            <Each of={props.rows()} key={(row) => row.id}>
+              {(row) => <ToolCardView row={row} />}
+            </Each>
+          )}
+        />
       ) : null}
     </View>
   );
@@ -196,6 +231,113 @@ export function reasoningChainsWheel(innerTop: number, innerContent: number, inn
   return (deltaY < 0 && atTop) || (deltaY > 0 && atBottom);
 }
 
+/** A collapsed single-choice lookup for ids that are not Row grouped choices (tool runs). */
+function groupChoiceFor(id: string): boolean | undefined {
+  return chosen(id);
+}
+
+interface InnerScrollState {
+  top: number;
+  content: number;
+  viewport: number;
+  lastTop: number;
+  follow: boolean;
+}
+
+const innerScrollStates = new Map<string, InnerScrollState>();
+
+function innerScrollState(id: string): InnerScrollState {
+  const existing = innerScrollStates.get(id);
+  if (existing !== undefined) return existing;
+  const created: InnerScrollState = { top: 0, content: 0, viewport: 0, lastTop: 0, follow: true };
+  innerScrollStates.set(id, created);
+  return created;
+}
+
+/**
+ * A capped native `<Scroll>` inside a timeline row: it scrolls on its own without clipping its
+ * overflow, follows its own end while streaming unless the reader scrolled up, and chains wheel
+ * movement to the transcript once it sits at an edge.
+ */
+function CappedScroll(props: {
+  id: () => string;
+  label: () => string;
+  scrollLabel: () => string;
+  outerClass: string;
+  scrollClass: string;
+  contentClass: string;
+  followEnd?: () => boolean;
+  content: () => JSX.Element;
+}) {
+  let scroller: ScrollRef | null = null;
+  cleanup(() => {
+    scroller = null;
+  });
+  const state = (): InnerScrollState => innerScrollState(props.id());
+  const followEnd = (): boolean => (props.followEnd === undefined ? false : props.followEnd());
+  const follow = (contentHeight: number): void => {
+    if (!followEnd()) return;
+    const st = state();
+    if (!st.follow || st.viewport <= 0) return;
+    const end = Math.max(0, contentHeight - st.viewport);
+    if (end - st.top <= 1) return;
+    st.top = end;
+    st.lastTop = end;
+    try {
+      scroller?.scrollTo({ y: end, animated: false });
+    } catch {
+      // The scroll view is between mounts; its content layout reports again.
+    }
+  };
+  const wheel = (event: { delta: { y: number }; deltaMode: "points" | "lines" }): void => {
+    const st = state();
+    const deltaY = event.deltaMode === "lines" ? event.delta.y * 16 : event.delta.y;
+    if (deltaY < 0 && followEnd()) st.follow = false;
+    if (reasoningChainsWheel(st.top, st.content, st.viewport, deltaY)) scrollTranscriptBy(deltaY);
+  };
+  return (
+    <View class={props.outerClass} accessibilityLabel={props.label()} onWheel={wheel}>
+      <Scroll
+        ref={(node) => {
+          scroller = node;
+        }}
+        accessibilityLabel={props.scrollLabel()}
+        bounces={false}
+        class={props.scrollClass}
+        onLayout={(event) => {
+          const st = state();
+          st.viewport = event.bounds.size.height;
+          follow(st.content);
+        }}
+        onScroll={(event) => {
+          const st = state();
+          const top = event.offset.y;
+          const content = event.contentSize.height;
+          const viewport = event.size.height;
+          st.top = top;
+          st.content = content;
+          if (viewport > 0) st.viewport = viewport;
+          const distance = content - viewport - top;
+          if (distance <= 2) st.follow = true;
+          else if (top < st.lastTop - 1) st.follow = false;
+          st.lastTop = top;
+        }}
+      >
+        <View
+          class={props.contentClass}
+          onLayout={(event) => {
+            const st = state();
+            st.content = event.bounds.size.height;
+            follow(st.content);
+          }}
+        >
+          {props.content()}
+        </View>
+      </Scroll>
+    </View>
+  );
+}
+
 /** Whether raw reasoning text has content a markdown render can draw as visible text. */
 export function hasVisibleReasoningText(raw: string): boolean {
   if (raw.trim() === "") return false;
@@ -210,27 +352,19 @@ export function hasVisibleReasoningText(raw: string): boolean {
 
 /** Model reasoning of a step: secondary, bounded, expandable, never merged into the answer. */
 export function ReasoningView(props: { row: () => Row }) {
+  const rowId = (): string => props.row().id;
   const open = () => isReasoningOpen(props.row());
   const body = () => props.row().body;
   const preview = () => reasoningPreview(body());
   if (body().search(/\S/) < 0) return null;
-  const rowId = props.row().id;
-  let innerTop = 0;
-  let innerContent = 0;
-  let innerViewport = 0;
-  const wheel = (event: { delta: { y: number }; deltaMode: "points" | "lines" }): void => {
-    if (!open()) return;
-    const deltaY = event.deltaMode === "lines" ? event.delta.y * 16 : event.delta.y;
-    if (reasoningChainsWheel(innerTop, innerContent, innerViewport, deltaY)) scrollTranscriptBy(deltaY);
-  };
   return (
-    <View class="min-w-0 max-w-full gap-1 self-start" accessibilityLabel={`reasoning ${rowId}`}>
+    <View class="min-w-0 max-w-full gap-1 self-start" accessibilityLabel={`reasoning ${rowId()}`}>
       <Tip
         tip={<HintBox text={open() ? t("chat.reasoningHide") : t("chat.reasoningShow")} align="start" />}
         class={reasoningTipClass}
       >
         <Button
-          accessibilityLabel={`reasoning-toggle ${rowId}`}
+          accessibilityLabel={`reasoning-toggle ${rowId()}`}
           expanded={open()}
           onPress={() => toggleReasoning(props.row())}
           class={`${reasoningToggleClass} ${round("control")} ${FOCUS} ${DISABLED}`}
@@ -239,28 +373,21 @@ export function ReasoningView(props: { row: () => Row }) {
           <Glyph name="Brain" size={GLYPH_SIZE.badge} tone="neutral" />
           <Text class="shrink-0 text-xs font-medium text-muted-foreground">{t("chat.reasoning")}</Text>
           {!open() && preview() !== "" ? (
-            <Text class={reasoningPreviewClass} accessibilityLabel={`reasoning-preview ${rowId}`}>{preview()}</Text>
+            <Text class={reasoningPreviewClass} accessibilityLabel={`reasoning-preview ${rowId()}`}>{preview()}</Text>
           ) : null}
         </Button>
       </Tip>
       {open() ? (
-        <View
-          class={`min-w-0 w-full border border-border/60 bg-muted/30 ${round("card")}`}
-          accessibilityLabel={`reasoning-body ${rowId}`}
-          onWheel={wheel}
-        >
-          <Scroll
-            accessibilityLabel={`reasoning-scroll ${rowId}`}
-            bounces={false}
-            class="max-h-64 min-h-0 w-full shrink-0 overflow-hidden"
-            contentClass="min-w-0 gap-1 p-3"
-            onScroll={(event) => {
-              innerTop = event.offset.y;
-              innerContent = event.contentSize.height;
-              innerViewport = event.size.height;
-            }}
-          >
-            {hasVisibleReasoningText(liveReasoningBody(body(), props.row().draft)) ? (
+        <CappedScroll
+          id={() => `reasoning:${rowId()}`}
+          label={() => `reasoning-body ${rowId()}`}
+          scrollLabel={() => `reasoning-scroll ${rowId()}`}
+          outerClass={`min-w-0 w-full border border-border/60 bg-muted/30 ${round("card")}`}
+          scrollClass="max-h-64 w-full"
+          contentClass="min-w-0 gap-1 p-3"
+          followEnd={() => props.row().draft === true}
+          content={() =>
+            hasVisibleReasoningText(liveReasoningBody(body(), props.row().draft)) ? (
               <TextView
                 markdown={liveReasoningBody(body(), props.row().draft)}
                 options={{ streaming: props.row().draft }}
@@ -271,9 +398,9 @@ export function ReasoningView(props: { row: () => Row }) {
               <View selectable class="min-w-0 w-full">
                 <Text class="min-w-0 w-full text-xs leading-relaxed text-muted-foreground">{liveReasoningBody(body(), props.row().draft)}</Text>
               </View>
-            )}
-          </Scroll>
-        </View>
+            )
+          }
+        />
       ) : null}
     </View>
   );
@@ -338,10 +465,19 @@ function Body(props: { row: () => Row }) {
 }
 
 /** One message: who, when, the Markdown body, the fold for a long user line and its evidence count. */
-export function MessageView(props: { row: () => Row }) {
+export function MessageView(props: { row: () => Row; activity?: boolean }) {
   const user = () => props.row().role === "user";
   // A reasoning-only assistant step has no prose bubble of its own.
   if (props.row().role === "assistant" && props.row().body.trim() === "" && props.row().tool === undefined) return null;
+  if (props.activity === true && !user()) {
+    return (
+      <View class="min-w-0 w-full" accessibilityLabel={`message ${props.row().role}`}>
+        <View class={`min-w-0 w-full border border-border/60 bg-muted/20 px-2.5 py-1.5 ${round("control")}`}>
+          <Body row={props.row} />
+        </View>
+      </View>
+    );
+  }
   return (
     <View
       class={`min-w-0 gap-1 ${user() ? "max-w-full self-end" : "w-full max-w-3xl"}`}
@@ -542,8 +678,50 @@ export function RefusalCard() {
   );
 }
 
-/** One entry of the timeline: a delegation card, a tool card, a message or a folded run of tool calls. */
-export function TimelineEntry(props: { item: () => TimelineItem }) {
+export const activityToggleClass = "min-w-0 w-full flex-row items-center gap-1.5 self-start border border-border/70 bg-card/60 px-2 py-1 hover:bg-accent active:bg-accent/80";
+export const activityPreviewClass = "min-w-0 flex-1 shrink line-clamp-1 text-xs text-muted-foreground";
+
+/** A turn's activity group (reasoning, tool runs and working text), collapsible with a one-line preview. */
+export function ActivityGroupView(props: { item: () => ActivityItem }) {
+  const item = (): ActivityItem => props.item();
+  const open = (): boolean => groupChoice(item()) ?? true;
+  const preview = (): string => {
+    const value = item().preview;
+    if (value !== "") return value;
+    const last = item().rows.at(-1);
+    return last?.role === "thinking" ? t("chat.reasoning") : t("chat.result");
+  };
+  return (
+    <View class="min-w-0 w-full gap-1 self-start" accessibilityLabel={`activity-group ${item().id}`}>
+      <Button
+        accessibilityLabel={`activity-group-toggle ${item().id}`}
+        expanded={open()}
+        onPress={() => toggleActivity(item())}
+        class={`${activityToggleClass} ${round("control")} ${FOCUS} ${DISABLED}`}
+      >
+        <Glyph name={open() ? "ChevronDown" : "ChevronRight"} size={GLYPH_SIZE.badge} color="muted-foreground" />
+        <Glyph name="Layers" size={GLYPH_SIZE.badge} tone="neutral" />
+        <Text class="shrink-0 text-xs font-medium text-muted-foreground">{t("task.turn")}</Text>
+        {!open() ? (
+          <Text class={activityPreviewClass} accessibilityLabel={`activity-preview ${item().id}`}>
+            {preview()}
+          </Text>
+        ) : null}
+        {item().running ? <Badge text={t("trace.running")} tone="primary" icon="Loader2" /> : null}
+      </Button>
+      {open() ? (
+        <View class="min-w-0 w-full gap-1 self-start" accessibilityLabel={`activity-body ${item().id}`}>
+          <Each of={foldActivityRows(item().rows)} key={(sub) => sub.id}>
+            {(sub) => <TimelineRow item={sub} activity />}
+          </Each>
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+/** One entry of a turn or the orphan tail: a delegation card, a tool card, a message, a reasoning block or a folded run. */
+function TimelineRow(props: { item: () => RowTimelineItem; activity?: boolean }) {
   const row = (): Row => {
     const item = props.item();
     return item.kind === "row" ? item.row : (item.rows[0] as Row);
@@ -555,7 +733,7 @@ export function TimelineEntry(props: { item: () => TimelineItem }) {
   return (
     <>
       {props.item().kind === "tools" ? (
-        <ToolRunView id={() => props.item().id} rows={rows} />
+        <ToolRunView id={() => (props.item().kind === "tools" ? props.item().id : "")} rows={rows} />
       ) : row().role === "thinking" ? (
         <ReasoningView row={row} />
       ) : isDelegationTool(row().tool?.name) ? (
@@ -565,7 +743,37 @@ export function TimelineEntry(props: { item: () => TimelineItem }) {
       ) : row().tool !== undefined ? (
         <ToolCardView row={row} />
       ) : (
-        <MessageView row={row} />
+        <MessageView row={row} activity={props.activity === true} />
+      )}
+    </>
+  );
+}
+
+/** One entry of the timeline: a turn activity group, a final answer row or an orphan row/tool run. */
+export function TimelineEntry(props: { item: () => TimelineItem }) {
+  const item = (): TimelineItem => props.item();
+  const rowId = (): string => {
+    const current = item();
+    return current.kind === "row" ? current.row.id : "";
+  };
+  const divider = (): boolean => {
+    const current = item();
+    return current.kind === "row" && current.divider === true;
+  };
+  return (
+    <>
+      {item().kind === "activity" ? (
+        <ActivityGroupView item={() => item() as ActivityItem} />
+      ) : (
+        <>
+          {divider() ? (
+            <View
+              class="mb-2 h-px w-full bg-border/60"
+              accessibilityLabel={`final-answer-divider ${rowId()}`}
+            />
+          ) : null}
+          <TimelineRow item={() => item() as RowTimelineItem} activity={false} />
+        </>
       )}
     </>
   );

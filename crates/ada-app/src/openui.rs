@@ -33,12 +33,15 @@ pub const PREAMBLE: [&str; 6] = [
     "The OpenUI program must start with root = Stack([...]). Use only the components listed here.",
 ];
 
-/// The legacy `additionalRules`.
-pub const RULES: [&str; 4] = [
+/// The legacy `additionalRules`, plus the grammar constraints that keep programs renderable.
+pub const RULES: [&str; 7] = [
     "Use OpenUI for the final answer only, not for intermediate planning or tool calls.",
     "When the task is still running, answer with Markdown; when it is finished, prefer OpenUI if the result has structure.",
     "Keep programs small: one root, a few cards and the data the user needs.",
     "Never invent a component or a prop; the component list is closed.",
+    "In Stack and Card children arrays, write only component calls; prose goes inside Text(\"...\"), never as a bare string or number child.",
+    "Keep every opening parenthesis and bracket matched by one closing delimiter; never add an extra `]` or `)` at the end of the program.",
+    "Never wrap the program in a code fence.",
 ];
 
 /// How a program is written: the shape the legacy test and its tool examples use (`name = Call(args)`,
@@ -125,4 +128,3 @@ pub fn system_prompt(settings: &Value, base: String) -> String {
     }
     format!("{base}\n\n{}", instructions())
 }
-

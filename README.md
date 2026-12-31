@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
-  <a href="https://github.com/darkplace/ADA/releases"><img src="https://img.shields.io/badge/version-0.1.2-blue.svg" alt="Version" /></a>
+  <a href="https://github.com/darkplace/ADA/releases"><img src="https://img.shields.io/badge/version-0.1.3-blue.svg" alt="Version" /></a>
   <a href="docs/updates.md"><img src="https://img.shields.io/badge/channel-Beta-orange.svg" alt="Channel" /></a>
 </p>
 
@@ -48,7 +48,7 @@ Prebuilt packages are published on the [Releases](https://github.com/darkplace/A
 - **macOS (Apple silicon):** `.dmg` containing the `ADA.app` bundle.
 - **Windows 11 x64:** Inno Setup `ADA-Setup-<version>.exe` installer; it installs the WebView2 runtime when missing.
 
-Release artifacts are installed and verified on clean systems before publication. See the [0.1.2 release notes](docs/releases/0.1.2.md) for details and known limitations.
+Release artifacts are installed and verified on clean systems before publication. See the [0.1.3 release notes](docs/releases/0.1.3.md) for details and known limitations.
 
 To build and install from source, see [Build from source](#build-from-source) and [Development](docs/development.md).
 
@@ -81,7 +81,7 @@ ADA ships a single **Beta** channel and updates itself from public GitHub Releas
 | [Architecture](docs/architecture.md) | Rust/NSH host, crates, platform matrix, bridge, storage, sandbox, builder, detection, security and data |
 | [Development](docs/development.md) | Requirements, build and check commands, packaging, update manifest, signing and installation per OS |
 | [Updates](docs/updates.md) | Beta channel, release feed, automatic updates and system-owned installs |
-| [Release notes 0.1.2](docs/releases/0.1.2.md) | Highlights, install notes and known limitations for version 0.1.2 |
+| [Release notes 0.1.3](docs/releases/0.1.3.md) | Highlights, install notes and known limitations for version 0.1.3 |
 | [Sculta](docs/sculta.md) | Optional external 3D engine (GPL-3.0-or-later, not included): manual install, panel, plugin, limits |
 | [End User Responsibility Notice](docs/EULA.md) | Lawful use, user responsibility and derived works |
 

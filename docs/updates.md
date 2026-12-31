@@ -4,7 +4,7 @@ ADA updates itself from public GitHub Releases of [`darkplace/ADA`](https://gith
 
 ## Release feed
 
-Releases are published as GitHub Releases tagged `v<version>` (for example `v0.1.2`) with:
+Releases are published as GitHub Releases tagged `v<version>` (for example `v0.1.3`) with:
 
 - `latest.json` — the update manifest (id `dev.ada.views`, version and, per platform, asset URL, SHA-256 and size). The NSH updater reads `https://github.com/darkplace/ADA/releases/latest/download/latest.json`, so the newest release must be a published, non-draft, non-prerelease release.
 - `ADA-<version>-linux-<x86_64|aarch64>.tar.gz` — Linux app tree (`ADA/`).

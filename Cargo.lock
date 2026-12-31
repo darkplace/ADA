@@ -127,6 +127,7 @@ dependencies = [
  "nsh-platform-linux",
  "nsh-platform-macos",
  "nsh-platform-windows",
+ "nsh-updater",
  "png 0.17.16",
  "rusqlite",
  "rustix 1.1.6",

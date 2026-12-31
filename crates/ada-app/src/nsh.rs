@@ -1334,11 +1334,49 @@ pub(crate) fn embedded_bundle() -> Result<Bundle, String> {
         declared: Some(declared),
         ..nsh_engine::Policy::default()
     };
-    Ok(
-        Bundle::source(embedded_source())
-            .with_app_id(Some("dev.ada.views"))
-            .with_policy(policy),
-    )
+    let mut bundle = Bundle::source(embedded_source())
+        .with_app_id(Some("dev.ada.views"))
+        .with_policy(policy);
+    bundle.updater_config = embedded_updater_config();
+    Ok(bundle)
+}
+
+/// Builds the updater configuration (`nsh-updater.json`) from `views/nsh.json` at compile time,
+/// in the exact compact form and key order `nsh package` writes. Returns `None` when the manifest
+/// lacks one of the fields, never panicking.
+fn embedded_updater_config() -> Option<std::sync::Arc<[u8]>> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        id: String,
+        version: String,
+        name: String,
+        build: u64,
+        updater: UpdaterSection,
+    }
+    #[derive(serde::Deserialize)]
+    struct UpdaterSection {
+        github: String,
+    }
+    #[derive(serde::Serialize)]
+    struct Config {
+        id: String,
+        version: String,
+        name: String,
+        github: String,
+        build: u64,
+    }
+
+    let manifest: Manifest =
+        serde_json::from_str(include_str!("../../../views/nsh.json")).ok()?;
+    let config = Config {
+        id: manifest.id,
+        version: manifest.version,
+        name: manifest.name,
+        github: manifest.updater.github,
+        build: manifest.build,
+    };
+    let bytes = serde_json::to_vec(&config).ok()?;
+    Some(std::sync::Arc::from(bytes))
 }
 
 /// Replaces one `asset:` literal in a bundle source with an inline data URI.

@@ -251,6 +251,8 @@ pub enum Event {
     MediaExportUiKit(Value),
     /// `ada.shell.openUrl` and its data (see [`crate::open_url`]).
     ShellUrl(Value),
+    /// A Linux AppImage update was installed; start this AppImage on restart and quit cleanly.
+    AppImageRestart(std::path::PathBuf),
     ExamplesBytes(Value),
     PromptRefine(Value),
     RecapGenerate(Value),
@@ -519,7 +521,6 @@ fn nsh_locale(tag: &str) -> Option<NshLocale> {
         _ => "en-US",
     })
 }
-
 
 pub fn asset_dirs(data_dir: &std::path::Path, projects: &[ada_domain::Project]) -> Vec<PathBuf> {
     let mut dirs = vec![data_dir.to_path_buf()];
@@ -853,6 +854,19 @@ impl NshHost {
             channel.handle(crate::open_url::OPEN_URL, move |call| {
                 let _ = links.unbounded_send(Event::ShellUrl(call.data().clone()));
             });
+            channel.handle(
+                crate::appimage_update::AVAILABLE,
+                crate::appimage_update::spawn_availability,
+            );
+            {
+                let events = tx.clone();
+                channel.handle(crate::appimage_update::INSTALL, move |call| {
+                    let events = events.clone();
+                    crate::appimage_update::spawn_install(call, move |target| {
+                        let _ = events.unbounded_send(Event::AppImageRestart(target));
+                    });
+                });
+            }
             for action in [
                 commands::PROJECT_CREATE,
                 commands::PROJECT_SAVE,
@@ -1304,7 +1318,6 @@ fn snapshot_digest(snapshot: &Value) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-
 /// Loads the development override when it is set, otherwise the bundle embedded at compile time.
 ///
 /// The embedded path carries `capabilities.json` into the bundle policy, so `capabilities.host`
@@ -1401,5 +1414,3 @@ fn embedded_source() -> String {
         include_bytes!("../assets/tray@2x.png"),
     )
 }
-
-

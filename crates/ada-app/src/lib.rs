@@ -3,6 +3,7 @@
 //! `unsafe`, under `cfg(target_os = "windows")`); the rest of the crate stays `deny(unsafe_code)`.
 #![deny(unsafe_code)]
 
+pub mod appimage_update;
 pub mod assets;
 pub mod board;
 pub mod brand_glyphs;

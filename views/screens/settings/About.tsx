@@ -17,7 +17,7 @@ import { GLYPH_SIZE, Glyph } from "../../glyph";
 import type { IconName } from "../../icons";
 import { ActionButton, DISABLED, FOCUS, fmt, round } from "../../ui/kit";
 import { Badge, CollapsibleSection, ErrorBanner, Fact, Row, SectionCard, Stat } from "../../ui/surfaces";
-import { checkForUpdates, forgetUpdateCheck, installedVersion, installAndRestartUpdate, openRelease, retryUpdate, updateChecking, updateState, updateTarget, type UpdateState } from "../../updates";
+import { appImageAvailable, checkForUpdates, forgetUpdateCheck, installedVersion, installAndRestartUpdate, openRelease, retryUpdate, updateChecking, updateState, updateTarget, type UpdateState } from "../../updates";
 
 /** Licence attribution for the projects this app derives from or ported code from; not a dependency list. */
 const CREDITS: readonly { name: string; license: string; repo?: string; url?: string }[] = [
@@ -180,8 +180,10 @@ function latestVersion(now: UpdateState): string {
  * the shell's reason. A newer version with `canInstall` downloads automatically with its progress
  * (`downloadUpdate`, verified by NSH) and stages install on quit (`installOnQuit`); About offers
  * Install and restart (`installAndRestart`) while an update is staged and Open release always for
- * the update's page. A failed download or install keeps Retry. When the app cannot replace itself
- * (`canInstall` false), nothing downloads and About shows the release page instead.
+ * the update's page. On a Linux AppImage the host replaces the running file when Install and
+ * restart is pressed, with progress and Retry on failure. A failed download or install keeps
+ * Retry. When the app can replace itself by neither path, nothing downloads and About shows the
+ * release page instead.
  */
 function UpdatesTab() {
   const stage = (): UpdateState => updateState();
@@ -199,15 +201,23 @@ function UpdatesTab() {
     if (now.kind !== "downloading" || now.total === null || now.total <= 0) return null;
     return Math.min(100, Math.max(0, Math.round((now.received / now.total) * 100)));
   };
+  const canInstall = (): boolean => {
+    const update = target();
+    return update !== null && (update.canInstall || appImageAvailable());
+  };
   const canRestart = (): boolean => {
     const now = stage();
     const update = updateTarget(now);
-    if (update === null || !update.canInstall) return false;
+    if (update === null) return false;
+    if (!update.canInstall) {
+      if (!appImageAvailable()) return false;
+      return now.kind === "available" || now.kind === "error";
+    }
     return now.kind === "ready" || (now.kind === "installing" && !now.restart);
   };
   const canRetry = (): boolean => {
     const now = stage();
-    return now.kind === "error" && now.update !== null && now.update.canInstall;
+    return now.kind === "error" && now.update !== null && (now.update.canInstall || appImageAvailable());
   };
   const reason = (): string => {
     const now = stage();
@@ -249,7 +259,7 @@ function UpdatesTab() {
           {isUpdatePresent() ? <Badge text={`${t("update.status.available")} ${displayVersion(target()?.version ?? "")}`} tone="info" icon="Download" /> : null}
           {stage().kind === "latest" ? <Badge text={t("update.status.latest")} tone="ok" icon="Check" /> : null}
           {stage().kind === "error" ? <Badge text={t("update.status.error")} tone="bad" /> : null}
-          {target() !== null && target()!.canInstall ? (
+          {canInstall() ? (
             <ActionButton
               primary
               icon="Download"
@@ -301,7 +311,7 @@ function UpdatesTab() {
         {restarting() ? (
           <View class="px-4 py-3"><Text class="text-xs text-muted-foreground">{t("update.hint.restarting")}</Text></View>
         ) : null}
-        {target() !== null && target()!.canInstall === false ? (
+        {target() !== null && target()!.canInstall === false && !appImageAvailable() ? (
           <View class="px-4 py-3"><Text class="text-xs text-muted-foreground">{t("update.hint.release")}</Text></View>
         ) : null}
         {stage().kind === "error" ? <View class="px-4 py-3"><ErrorBanner label="updates-error" text={reason()} /></View> : null}

@@ -181,6 +181,16 @@ fn set_readable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Writes (or updates) the icon and desktop entry for `appimage` with the bundled icon,
+/// resolving the user data root from the process environment (`XDG_DATA_HOME` or `HOME`).
+#[cfg(target_os = "linux")]
+pub fn integrate_appimage(appimage: &Path) -> Result<Report, String> {
+    let data_root = data_root_with(|key| std::env::var_os(key)).ok_or_else(|| {
+        "cannot resolve the user data directory (set XDG_DATA_HOME or HOME)".to_owned()
+    })?;
+    integrate_at(appimage, &data_root, APPIMAGE_ICON)
+}
+
 /// Writes (or updates) the icon and desktop entry under `data_root` for `appimage`. Other
 /// desktop or icon files are never touched.
 pub fn integrate_at(appimage: &Path, data_root: &Path, icon: &[u8]) -> Result<Report, String> {
@@ -259,4 +269,3 @@ pub fn integrate_on_startup() {
         }
     }
 }
-

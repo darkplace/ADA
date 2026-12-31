@@ -1,12 +1,15 @@
-// About > Updates and the sidebar update indicator, backed by NSH's native updater (`nsh/updater`).
+// About > Updates and the sidebar update indicator, backed by NSH's native updater (`nsh/updater`)
+// and, on Linux AppImage installs, by the host's AppImage self-update commands.
 //
 // `connectUpdates` starts a quiet check when the app connects and repeats it every six hours;
 // quiet checks never show an error state. A manual check from About reports every outcome.
-// When a newer release is found the sidebar signal `updateAvailable` turns on and, when the
+// When a newer release is found the sidebar signal `updateAvailable` turns on. When the
 // installed app can replace itself (`canInstall`), the archive downloads in the background with
 // progress, NSH verifies its SHA-256 against the manifest, and `installOnQuit` stages it so the
 // next launch runs the new version. About offers Install and restart (`installAndRestart`) and
-// Open release. When the app cannot replace itself, nothing is downloaded and About shows the
+// Open release. On Linux AppImage installs the host reports `ada.update.appimage` available;
+// nothing downloads automatically, and Install and restart runs `ada.update.appimage.install`
+// with progress events. When the app can do neither, nothing is downloaded and About shows the
 // release page.
 //
 // The state is one state machine: idle -> checking -> latest | available -> downloading -> ready
@@ -37,8 +40,29 @@ const SEMVER = /^v?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?$/;
 
 const state = signal<UpdateState>({ kind: "idle" });
 
+/** Whether the host can replace a Linux AppImage in place (`ada.update.appimage`). */
+const appImage = signal(false);
+
 /** The last state, as About draws it. */
 export const updateState = (): UpdateState => state();
+
+/** Whether this Linux AppImage can update itself through the host. */
+export const appImageAvailable = (): boolean => appImage();
+
+/** Asked at connect and quiet: a host without the command or a rejected call leaves it false. */
+export async function refreshAppImageAvailability(): Promise<boolean> {
+  let available = false;
+  try {
+    if (typeof host.call === "function") {
+      const answer = await host.call("ada.update.appimage", null, { timeout: 5000 });
+      available = typeof answer === "object" && answer !== null && (answer as { available?: unknown }).available === true;
+    }
+  } catch {
+    available = false;
+  }
+  appImage.set(available);
+  return available;
+}
 
 /** A manual check is on its way; Check now wears the spinner and cannot be pressed again. */
 export const updateChecking = (): boolean => state().kind === "checking";
@@ -85,6 +109,9 @@ let checkSeq = 0;
 let manualInFlight = false;
 let downloadSeq = 0;
 let downloadBusy = false;
+let appImageSeq = 0;
+let appImageBusy = false;
+let stopAppImageProgress: (() => void) | null = null;
 
 /**
  * One check. A manual check (`quiet` false) shows "checking" and reports its outcome; a quiet
@@ -159,6 +186,60 @@ function startDownload(update: AppUpdate): void {
   })();
 }
 
+/**
+ * Installs the update as a Linux AppImage: the host downloads and verifies the release
+ * AppImage, replaces the running one and restarts. Progress events update the downloading
+ * state; a rejection keeps the update so Retry runs it again.
+ */
+function startAppImageInstall(update: AppUpdate): void {
+  if (!appImageAvailable() || appImageBusy) return;
+  appImageBusy = true;
+  const seq = ++appImageSeq;
+  state.set({ kind: "downloading", update, received: 0, total: null });
+  let received = 0;
+  let total: number | null = null;
+  let phase: UpdatePhase = "download";
+  try {
+    stopAppImageProgress?.();
+    stopAppImageProgress = host.on("ada.update.appimage.progress", (data: unknown) => {
+      if (seq !== appImageSeq) return;
+      const current = state();
+      if (current.kind !== "downloading") return;
+      const progress = (typeof data === "object" && data !== null ? data : {}) as { received?: unknown; total?: unknown };
+      if (typeof progress.received === "number" && Number.isFinite(progress.received)) {
+        received = Math.max(0, progress.received);
+      }
+      if (typeof progress.total === "number" && Number.isFinite(progress.total)) {
+        total = Math.max(0, progress.total);
+      }
+      if (total !== null && received >= total) phase = "install";
+      state.set({ kind: "downloading", update, received, total });
+    });
+  } catch {
+    stopAppImageProgress = null;
+  }
+  void (async () => {
+    try {
+      await host.call("ada.update.appimage.install", { url: update.url }, { timeout: 0 });
+      if (seq !== appImageSeq) return;
+      state.set({ kind: "installing", update, restart: true });
+    } catch (error) {
+      if (seq !== appImageSeq) return;
+      state.set({ kind: "error", reason: errorText(error), update, phase });
+    } finally {
+      if (seq === appImageSeq) {
+        appImageBusy = false;
+        try {
+          stopAppImageProgress?.();
+        } catch {
+          // A gone listener needs no cleanup.
+        }
+        stopAppImageProgress = null;
+      }
+    }
+  })();
+}
+
 /** Asks for one manual check; a check already in flight is not doubled. */
 export function checkForUpdates(): void {
   const kind = state().kind;
@@ -169,14 +250,24 @@ export function checkForUpdates(): void {
 /** Retries a failed download or install of the update the error belongs to. */
 export function retryUpdate(): void {
   const now = state();
-  if (now.kind !== "error" || now.update === null || !now.update.canInstall) return;
-  downloadBusy = false;
-  startDownload(now.update);
+  if (now.kind !== "error" || now.update === null) return;
+  if (now.update.canInstall) {
+    downloadBusy = false;
+    startDownload(now.update);
+    return;
+  }
+  if (appImageAvailable()) startAppImageInstall(now.update);
 }
 
 /** Replaces the installed app now and restarts; the promise settles only on failure. */
 export function installAndRestartUpdate(): void {
   const now = state();
+  if (now.kind === "available" || now.kind === "error") {
+    const update = now.update;
+    if (update === null || update.canInstall || !appImageAvailable()) return;
+    startAppImageInstall(update);
+    return;
+  }
   if (now.kind !== "ready" && now.kind !== "installing") return;
   if (!now.update.canInstall) return;
   if (now.kind === "installing" && now.restart) return;
@@ -213,6 +304,14 @@ export function forgetUpdateCheck(): void {
   downloadSeq += 1;
   downloadBusy = false;
   manualInFlight = false;
+  appImageSeq += 1;
+  appImageBusy = false;
+  try {
+    stopAppImageProgress?.();
+  } catch {
+    // A gone listener needs no cleanup.
+  }
+  stopAppImageProgress = null;
   updateAvailable.set(false);
   state.set({ kind: "idle" });
 }
@@ -224,6 +323,7 @@ export function forgetUpdateCheck(): void {
 export function connectUpdates(): void {
   if (connected) return;
   connected = true;
+  void refreshAppImageAvailability();
   void runCheck(true);
   setInterval(() => {
     const now = state();

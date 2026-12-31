@@ -9,7 +9,7 @@ Outputs in --out:
   ada-<version>-1.<rpm_arch>.rpm        RPM package with the same payload and dependencies
   ada-<version>-1-<pac_arch>.pkg.tar.zst
                                         Arch package (PKGINFO + gzip MTREE + root-owned tar)
-  ADA-<version>-<appimage_arch>.AppImage
+  ADA-<appimage_arch>.AppImage
                                         Self-contained AppDir: bundled GTK4/GTK3, WebKitGTK 6.0
                                         and 4.1, GLib/GIO, fonts, MIME data, WebKit helpers,
                                         bubblewrap, xdg-dbus-proxy, ffmpeg and glibc/loader
@@ -1182,7 +1182,7 @@ exec "$APPDIR/{PKG_DIR}/$mode" "$@"
     os.chmod(app_run, 0o755)
     self_check_appimage(app, webkit_dirs)
 
-    output = out / f"{name}-{version}-{appimage_arch}.AppImage"
+    output = out / f"ADA-{appimage_arch}.AppImage"
     env = dict(os.environ)
     env["ARCH"] = appimage_arch
     result = subprocess.run(

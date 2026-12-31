@@ -347,6 +347,8 @@ pub(crate) struct Shell {
     quitting: Arc<AtomicBool>,
     /// Guards idempotent cleanup between `quit_now` and `app.connect_shutdown`.
     cleaned_up: bool,
+    /// Linux AppImage to start detached after cleanup (self-update restart).
+    relaunch: Option<PathBuf>,
     /// The `plugins` list last given to the views; `refresh` sends [`crate::plugins::panel::EVENT`]
     /// only when it changes.
     last_plugins: String,
@@ -555,6 +557,7 @@ impl Shell {
             close_to_tray,
             quitting,
             cleaned_up: false,
+            relaunch: None,
             last_plugins,
         };
         if let Some(host) = &shell.nsh {
@@ -848,6 +851,10 @@ impl Shell {
                 if let Some(host) = &self.nsh {
                     host.send(crate::open_url::REPLY, reply);
                 }
+            }
+            Event::AppImageRestart(path) => {
+                self.relaunch = Some(path);
+                self.quit_now();
             }
             Event::FsPick { action, data } => {
                 let Some(host) = &self.nsh else { return };
@@ -2959,6 +2966,11 @@ impl Shell {
         }
         self.locked_project = None;
         self.data.locks.release_all();
+        if let Some(path) = self.relaunch.take() {
+            if let Err(error) = crate::appimage_update::spawn_updated(&path) {
+                eprintln!("ADA: cannot start the updated AppImage: {error}");
+            }
+        }
     }
 
     /// Ends the app for real, whatever `closeToTray`, the tray registration or the window state say.
@@ -3048,4 +3060,3 @@ fn chrome_report(
     };
     format!("{} ({frame})", chrome.as_str())
 }
-
